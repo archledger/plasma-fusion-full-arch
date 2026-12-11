@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -107,11 +108,12 @@ def candidates(args) -> None:
             or record["draft"] is not False):
         raise ValueError("candidates must be a published prerelease")
     release_id = positive_int(record["id"])
-    remote = {a["name"]: a for a in pages(f"{releases}/{release_id}/assets?per_page=100")}
+    inventory = list(pages(f"{releases}/{release_id}/assets?per_page=100"))
+    remote = {asset["name"]: asset for asset in inventory}
 
     current_name = f"current-{db}.json"
     latest = 0
-    old_files = set()
+    old_packages: dict[str, set[str]] = {}
     if current_name in remote:
         old = release_manifest(releases, remote[current_name])
         if old is not None:
@@ -120,7 +122,8 @@ def candidates(args) -> None:
             latest = old.set
     # The alias can disappear during clobber or advance before pruning finishes. Retained
     # manifests still identify what was published and which files are safe to retire.
-    for name, asset in sorted(remote.items()):
+    for asset in sorted(inventory, key=lambda asset: asset["name"]):
+        name = asset["name"]
         if not re.fullmatch(r"set-[0-9]+\.json", name):
             continue
         old = release_manifest(releases, asset)
@@ -131,7 +134,8 @@ def candidates(args) -> None:
         if old.kind == "candidate" and candidate_db(old.target) == db:
             latest = max(latest, old.set)
             if old.set < manifest.set:
-                old_files.update(p.file for p in old.packages)
+                for package in old.packages:
+                    old_packages.setdefault(package.file, set()).add(package.sha256)
     if manifest.set < latest:
         raise ValueError(f"cannot publish set {manifest.set}: {db} has newer set {latest}")
 
@@ -164,11 +168,36 @@ def candidates(args) -> None:
         upload(db_files, clobber=True)
         upload([current], clobber=True)
 
-    superseded = old_files - {p.file for p in manifest.packages}
+    superseded = old_packages.keys() - {p.file for p in manifest.packages}
+    name_counts = Counter(asset["name"] for asset in inventory)
     for name in sorted(superseded):
-        for obsolete in (name, f"{name}.sig"):
-            if obsolete in remote and remote[obsolete]["state"] == "uploaded":
-                gh("release", "delete-asset", "candidates", obsolete, "--repo", args.repo, "--yes")
+        sig_name = f"{name}.sig"
+        package, signature = remote.get(name), remote.get(sig_name)
+        if package is None:
+            if signature is not None:
+                print(f"Keeping {sig_name}: the archived package is absent", file=sys.stderr)
+            continue
+        digests = old_packages[name]
+        if len(digests) != 1 or name_counts[name] > 1 or name_counts[sig_name] > 1:
+            print(f"Keeping {name} and any signature: conflicting inventory", file=sys.stderr)
+            continue
+        expected = f"sha256:{next(iter(digests))}"
+        if package.get("state") != "uploaded" or package.get("digest") != expected:
+            print(f"Keeping {name} and any signature: no uploaded package matches "
+                  "the archived digest", file=sys.stderr)
+            continue
+        try:
+            package_id = positive_int(package.get("id"))
+            signature_id = (positive_int(signature.get("id"))
+                            if signature is not None and signature.get("state") == "uploaded"
+                            else None)
+        except ValueError:
+            print(f"Keeping {name} and any signature: invalid release asset ID", file=sys.stderr)
+            continue
+        # Keep the matching package as authority for a retry if deleting its signature fails.
+        if signature_id is not None:
+            gh("api", f"{releases}/assets/{signature_id}", "--method", "DELETE")
+        gh("api", f"{releases}/assets/{package_id}", "--method", "DELETE")
 
 
 def report(args) -> None:

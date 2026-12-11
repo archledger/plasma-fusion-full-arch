@@ -56,9 +56,10 @@ A candidates database holds one set at a time, and `current-<database>.json` nam
 also leaves its manifest `set-<R>.json` and its database `set-<R>.db` there.
 
 The publisher refuses sets older than the database's current or archived set manifests.
-It uploads packages before the snapshots and database aliases, then removes known older
-packages and signatures for that database using the retained manifests. The snapshots and
-trial keys stay available.
+It uploads packages before the snapshots and database aliases, then removes older packages
+only when their uploaded digests match the retained manifests for that database. It removes
+the matching package's signature first and leaves replacements and unpaired signatures for
+maintainer review. The snapshots and trial keys stay available.
 
 ### Recovering a partial candidates upload
 
