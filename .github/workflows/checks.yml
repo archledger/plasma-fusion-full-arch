@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+# Inside a container GitHub runs steps with sh by default; the scripts are bash.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: checks-${{ github.ref }}
   cancel-in-progress: true

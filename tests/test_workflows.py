@@ -46,10 +46,23 @@ BUILD_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "w
 # The check names the main branch's ruleset requires (tests, DCO and attribution) and lint.
 CHECK_NAMES = {"checks.yml": {"tests", "lint"}, "commits.yml": {"DCO and attribution"}}
 
+# The only actions a job in the environment repo-signing may use: whatever runs there can reach
+# the signing key. Add one only with a review of what it runs.
+SIGNING_ACTIONS = frozenset({"actions/checkout", "actions/download-artifact"})
+
 PINNED = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)[ \t]*(#.*)?$", re.MULTILINE)
 VERSION_COMMENT = re.compile(r"#\s*v\d+(\.\d+)*\s*$")
-SECRET_REF = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\s*\[)")
+# ${{ … }}, whose end is the first }} outside a single-quoted string.
+EXPRESSION = re.compile(r"\$\{\{((?:'[^']*'|[^'])*?)\}\}")
+# Inside an expression: a string literal, skipped, or the secrets context (ctx), with the secret
+# it names when the next token is a property (prop) or a quoted index (sq, dq).
+SECRETS_USE = re.compile(
+    r"""'(?:[^']|'')*'|"[^"]*"|(?<![\w.-])(?P<ctx>secrets)(?![\w-])"""
+    r"""(?:\s*\.\s*(?P<prop>[A-Za-z_][\w-]*)|\s*\[\s*(?:'(?P<sq>[^']*)'|"(?P<dq>[^"]*)")\s*\])?""",
+    re.IGNORECASE)
+WHOLE_CONTEXT = "the whole secrets context"
+INHERIT = "secrets: inherit"
 RECIPE_RUN = re.compile(r"\b(makepkg|podman)\b|\b(build-set|stamp|pins)\.sh\b")
 CLONE_RUN = re.compile(r"\bgit\s+clone\b|\bgh\s+repo\s+clone\b")
 THIS_REPOSITORY = "${{ github.repository }}"
@@ -88,11 +101,44 @@ def strings(node):
             yield from strings(value)
 
 
+def if_values(node):
+    """The value of every if: key in NODE, which is an expression even without ${{ }}."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "if" and isinstance(value, str):
+                yield value
+            yield from if_values(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from if_values(value)
+
+
+def expressions(node):
+    for s in strings(node):
+        yield from (m.group(1) for m in EXPRESSION.finditer(s))
+    yield from if_values(node)
+
+
 def secret_names(node) -> set[str]:
-    names = {m.group(1) or "secrets[...]" for s in strings(node) for m in SECRET_REF.finditer(s)}
+    """The secrets NODE's expressions name, upper-case (GitHub ignores their case).
+
+    Any use of the context other than secrets.NAME or secrets['NAME'] gives WHOLE_CONTEXT, and
+    a reusable workflow call's `secrets: inherit` gives INHERIT. Text outside expressions, such
+    as a run: script's prose, is not read.
+    """
+    names = set()
+    for expr in expressions(node):
+        for m in SECRETS_USE.finditer(expr):
+            if m.group("ctx"):
+                name = m.group("prop") or m.group("sq") or m.group("dq")
+                names.add(name.upper() if name else WHOLE_CONTEXT)
     if isinstance(node, dict) and node.get("secrets") == "inherit":
-        names.add("secrets: inherit")
+        names.add(INHERIT)
     return names
+
+
+def described(names) -> str:
+    return ", ".join(n if n in (WHOLE_CONTEXT, INHERIT) else f"secrets.{n}" for n in sorted(names))
 
 
 def environment_name(job: dict):
@@ -154,12 +200,14 @@ def check_signing_secret(workflows, expected):
     examined, problems = set(), []
     for wf in workflows:
         outside = {k: v for k, v in wf.doc.items() if k != "jobs"}
-        for name in sorted(secret_names(outside) - {"GITHUB_TOKEN"}):
-            problems.append(f"{wf.name}: secret {name} is named outside a job")
+        other = secret_names(outside) - {"GITHUB_TOKEN"}
+        if other:
+            problems.append(f"{wf.name}: uses {described(other)} outside a job")
     for wf, job_id, job in jobs(workflows):
         names = secret_names(job)
-        for name in sorted(names - {SIGNING_SECRET, "GITHUB_TOKEN"}):
-            problems.append(f"{wf.name}: {job_id}: names secret {name}")
+        other = names - {SIGNING_SECRET, "GITHUB_TOKEN"}
+        if other:
+            problems.append(f"{wf.name}: {job_id}: uses {described(other)}")
         if SIGNING_SECRET in names:
             examined.add((wf.name, job_id))
             if environment_name(job) != ENVIRONMENT:
@@ -175,7 +223,7 @@ def check_source_building(workflows, expected):
             continue
         examined.add((wf.name, job_id))
         if secret_names(job):
-            problems.append(f"{wf.name}: {job_id}: names secrets {sorted(secret_names(job))}")
+            problems.append(f"{wf.name}: {job_id}: uses {described(secret_names(job))}")
         if "environment" in job:
             problems.append(f"{wf.name}: {job_id}: has an environment")
         if job.get("permissions") != BUILD_PERMISSIONS:
@@ -189,13 +237,18 @@ def check_signing_jobs(workflows, expected):
         if environment_name(job) != ENVIRONMENT:
             continue
         examined.add((wf.name, job_id))
+        if "uses" in job:
+            problems.append(f"{wf.name}: {job_id}: calls the reusable workflow {job['uses']}")
         for step in job.get("steps") or []:
             run = step.get("run") or ""
             if RECIPE_RUN.search(run):
                 problems.append(f"{wf.name}: {job_id}: runs {RECIPE_RUN.search(run).group(0)}")
             if CLONE_RUN.search(run):
                 problems.append(f"{wf.name}: {job_id}: clones a repository")
-            if str(step.get("uses", "")).startswith("actions/checkout@"):
+            ref = str(step.get("uses", ""))
+            if ref and ref.split("@", 1)[0] not in SIGNING_ACTIONS:
+                problems.append(f"{wf.name}: {job_id}: uses {ref}, not in SIGNING_ACTIONS")
+            if ref.startswith("actions/checkout@"):
                 repo = (step.get("with") or {}).get("repository", THIS_REPOSITORY)
                 if repo != THIS_REPOSITORY:
                     problems.append(f"{wf.name}: {job_id}: checks out {repo}")
@@ -365,6 +418,9 @@ jobs:
       attestations: read
     steps:
       - uses: actions/checkout@{SHA} # v7.0.1
+      - uses: actions/download-artifact@{SHA} # v8.0.2
+        with:
+          name: set-157
       - env:
           KEY: ${{{{ secrets.ARCH_REPO_SIGNING_KEY }}}}
           GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
@@ -398,9 +454,10 @@ BREAKS = [
     ("a recipe in the signing job", "run: bin/sign-set.sh", "run: makepkg; bin/sign-set.sh",
      {"signing"}),
     ("another repository checked out for signing",
-     f"      - uses: actions/checkout@{SHA} # v7.0.1\n      - env:",
+     f"      - uses: actions/checkout@{SHA} # v7.0.1\n      - uses: actions/download",
      f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n"
-     "          repository: archledger/plasma-fusion\n      - env:", {"signing"}),
+     "          repository: archledger/plasma-fusion\n      - uses: actions/download",
+     {"signing"}),
     ("a cancellable publication", "cancel-in-progress: false", "cancel-in-progress: true",
      {"concurrency"}),
     # The non-vacuity rule: each expected job that loses its kind is reported as not examined.
@@ -412,6 +469,40 @@ BREAKS = [
      {"secret"}),
     ("the build job renamed", "  build:\n", "  compile:\n",
      {"expected", "pinned", "source-building"}),
+    # Secrets are read from expressions: every ${{ }}, and the whole of every if:. Any use of
+    # the secrets context other than secrets.NAME or secrets['NAME'] counts as all of it.
+    ("the whole context in the build job", "      - run: bin/build-set.sh\n",
+     "      - run: bin/build-set.sh\n        env:\n          ALL: ${{ toJSON(secrets) }}\n",
+     {"source-building", "secret"}),
+    ("the whole context after a '}}' string", "      - run: bin/build-set.sh\n",
+     "      - run: bin/build-set.sh\n        env:\n"
+     "          ALL: ${{ format('}}{0}', toJSON(secrets)) }}\n", {"source-building", "secret"}),
+    ("a computed secret name in the signing job", "          GH_TOKEN:",
+     "          ONE: ${{ secrets[matrix.name] }}\n          GH_TOKEN:", {"secret"}),
+    ("a bare if: naming a secret in the build job", "  build:\n    runs-on: ubuntu-24.04\n",
+     "  build:\n    if: secrets.X != ''\n    runs-on: ubuntu-24.04\n",
+     {"source-building", "secret"}),
+    ("the whole context passed to an action in the signing job", "          name: set-157\n",
+     "          name: set-157\n          github-token: ${{ secrets }}\n", {"secret"}),
+    ("secrets.json and secrets.X outside expressions", "      - run: bin/build-set.sh\n",
+     "      - name: Write secrets.json, never secrets.X\n"
+     "        run: bin/build-set.sh > secrets.json\n", set()),
+    ("a string and a property called secrets", "  build:\n    runs-on: ubuntu-24.04\n",
+     "  build:\n    if: github.ref != 'refs/heads/secrets' && inputs.secrets != 'x'\n"
+     "    runs-on: ubuntu-24.04\n", set()),
+    # A signing job uses only the allowed actions (SIGNING_ACTIONS).
+    ("another action in the signing job", "run: bin/sign-set.sh --key-env KEY\n",
+     f"run: bin/sign-set.sh --key-env KEY\n      - uses: someone/upload@{SHA} # v1.0.0\n",
+     {"signing"}),
+    ("a local action in the signing job", "run: bin/sign-set.sh --key-env KEY\n",
+     "run: bin/sign-set.sh --key-env KEY\n      - uses: ./.github/actions/upload\n",
+     {"pinned", "signing"}),
+    ("a docker:// step in the signing job", "run: bin/sign-set.sh --key-env KEY\n",
+     f"run: bin/sign-set.sh --key-env KEY\n      - uses: docker://alpine@sha256:{SHA}{SHA[:24]}"
+     " # v3.21\n", {"pinned", "signing"}),
+    ("a reusable workflow in the signing environment", "run: bin/sign-set.sh --key-env KEY\n",
+     "run: bin/sign-set.sh --key-env KEY\n  sign:\n    uses: ./.github/workflows/sign.yml\n"
+     "    environment: repo-signing\n", {"pinned", "signing"}),
 ]
 
 
@@ -429,6 +520,10 @@ class CheckSelfTest(unittest.TestCase):
                 self.assertEqual(GOOD.count(old), 1, old)
                 found = self.problems(GOOD.replace(old, new))
                 self.assertEqual({k for k, v in found.items() if v}, failing, found)
+
+    def test_signing_job_may_download_artifacts(self):
+        self.assertIn("actions/download-artifact@", GOOD)
+        self.assertEqual(self.problems(GOOD)["signing"], [])
 
     def test_unexamined_jobs_are_named(self):
         found = self.problems(GOOD.replace("      contents: write\n", "      contents: read\n"))
