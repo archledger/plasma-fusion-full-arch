@@ -142,7 +142,11 @@ def _fail(where: str, problem: str):
     raise ManifestError(f"{where}: {problem}")
 
 
-def _no_repeats(pairs: list[tuple[str, object]]) -> dict:
+def no_repeated_keys(pairs: list[tuple[str, object]]) -> dict:
+    """json.loads' object_pairs_hook: a JSON object that gives a key twice is a ManifestError.
+
+    json.loads alone keeps the last value, which a reader with another rule could read apart.
+    """
     d = {}
     for key, value in pairs:
         if key in d:
@@ -322,7 +326,7 @@ def _approval(value: object) -> list[Approval]:
 def load(text: str) -> Manifest:
     """Read and check a set.json; raises ManifestError naming the field it refuses."""
     try:
-        d = json.loads(text, object_pairs_hook=_no_repeats)
+        d = json.loads(text, object_pairs_hook=no_repeated_keys)
     except json.JSONDecodeError as e:
         raise ManifestError(f"set.json: not JSON ({e})") from None
     _keys(d, tuple(f.name for f in fields(Manifest)), "")
@@ -453,8 +457,8 @@ def load_records(text: str) -> list[RecordRow]:
 def stale_records(m: Manifest, table: list[RecordRow],
                   versions: dict[str, str | None]) -> list[tuple[str, str, str, str]]:
     """(part, key, recorded, available) for each exact row whose recorded value differs from the
-    upstream version of its package in versions. A None version (the package is gone from that
-    repository) is skipped; a package missing from versions is a KeyError."""
+    upstream version of its package in versions, without its epoch. A None version (the package
+    is gone from that repository) is skipped; a package missing from versions is a KeyError."""
     out = []
     for row in table:
         if row.mode != "exact":
@@ -462,7 +466,11 @@ def stale_records(m: Manifest, table: list[RecordRow],
         available = versions[row.package]
         if available is None:
             continue
-        available = upstream(available)
+        # Ruling R20: a record is the library's own version as the part's CMake found it
+        # (KDecoration3's, say), which never carries Arch's epoch. So the epoch is dropped
+        # before comparing, or an epoch alone would read as a move forever, and the version
+        # reported is the one a rebuild would record.
+        available = upstream(available).split(":")[-1]
         for part in (m.records if row.part == "*" else [row.part]):
             recorded = m.records.get(part, {}).get(row.key)
             if recorded is not None and recorded != available:

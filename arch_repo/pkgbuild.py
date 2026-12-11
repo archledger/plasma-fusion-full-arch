@@ -4,17 +4,23 @@
 
 The publish job holds the signing key, so it never runs a recipe (makepkg sources a PKGBUILD as
 bash). It reads only the plain forms: one top-level pkgname=(…) of plain words, possibly over
-several lines, and one top-level pkgver=VERSION. Anything else that names pkgname or pkgver, other
-than a $pkgname, ${pkgver} reference or a whole-line comment, could change what makepkg builds,
-so it is refused, as are a $, a backquote, a quote or a subshell in either value.
+several lines, and one top-level pkgver=VERSION. A $, a backquote, a quote or a subshell in
+either value is refused. So is any other line that names pkgname or pkgver, other than a plain
+$name or ${name} reference or a whole-line comment: a second or indented assignment, +=,
+declare, printf -v, eval, a pkgver() function, or an expansion such as ${pkgname[9]:=x}.
+
+That is not proof that bash would agree. bash can also set a variable through a name it builds
+at run time (eval or declare with an expanded name, say), which no static reading can see. The
+publish job's check-set.sh is the check that holds: it compares this answer with the name and
+version in every built package's .PKGINFO, so a PKGBUILD read wrongly here refuses the set.
 """
 
 import re
 
 from .versions import NAME
 
-# pkgname or pkgver as a word, unless it is a $name or ${name} reference.
-_MENTION = re.compile(r"(?<!\$)(?<!\$\{)\b(pkgname|pkgver)\b")
+# pkgname or pkgver as a word, with the $ or ${ before it and the } after it, if any.
+_MENTION = re.compile(r"(\$\{|\$)?\b(pkgname|pkgver)\b(\})?")
 _NAME = re.compile(NAME)
 # A plain pkgver (makepkg refuses -, : and /), then at most a comment. bash starts a comment
 # only at the start of a word: pkgver=1#x is 1#x.
@@ -35,7 +41,9 @@ def _assignments(lines: list[str]) -> dict[str, int]:
         if line.lstrip().startswith("#"):
             continue
         for m in _MENTION.finditer(line):
-            word = m.group(1)
+            before, word, after = m.groups()
+            if before == "$" or (before == "${" and after):
+                continue  # $pkgver or ${pkgver}: a reference, which changes nothing
             if m.start() != 0 or not line.startswith(word + "="):
                 raise PkgbuildError(f"line {i + 1}: {word} outside a plain top-level {word}=")
             if word in found:

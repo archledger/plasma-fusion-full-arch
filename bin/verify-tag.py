@@ -5,12 +5,14 @@
 
     bin/verify-tag.py REPO_URL TAG COMMIT
 
-The tag (the fork's v<X.Y.Z>-pf<N> or Plasma Fusion's v<A.B.C>) must be annotated, point at
-COMMIT, the tested commit, and be signed by the owner's release key. The key is the public key
-committed at keys/release-signing-key.asc, whose fingerprint must be the release key's. Only the
-tag is fetched; nothing from the repository is checked out or run (arch_repo.tags.verify_tag).
+REPO_URL is an https:// URL, such as https://github.com/archledger/kwin.git. The tag (the fork's
+v<X.Y.Z>-pf<N> or Plasma Fusion's v<A.B.C>) must be annotated, point at COMMIT, the tested
+commit, and be signed by the owner's release key. The key is the public key committed at
+keys/release-signing-key.asc, whose fingerprint must be the release key's. Only the tag is
+fetched; nothing from the repository is checked out or run (arch_repo.tags.verify_tag).
 
-Exits 0 when the tag holds, 8 with the reason when it does not, 2 on a usage error.
+Exits 0 when the tag holds, 8 with the reason when it does not or cannot be checked (gpg
+missing, a time limit), 2 on a usage error.
 """
 
 import sys

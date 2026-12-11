@@ -35,10 +35,13 @@ BUILT_FROM = {"candidate": "commit", "rebuild": "tag"}
 
 
 def read_json(path: str, flag: str):
-    from arch_repo.manifest import ManifestError
+    """A JSON input, refusing a repeated key as load() does."""
+    from arch_repo.manifest import ManifestError, no_repeated_keys
 
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(), object_pairs_hook=no_repeated_keys)
+    except ManifestError as e:
+        raise ManifestError(f"{flag}: {e}") from None
     except (OSError, ValueError) as e:
         raise ManifestError(f"{flag}: cannot read {path} as JSON ({e})") from None
 

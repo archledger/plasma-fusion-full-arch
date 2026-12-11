@@ -318,6 +318,13 @@ class RecordsTest(unittest.TestCase):
         with self.assertRaises(KeyError):
             stale_records(self.m, self.table, versions)
 
+    def test_a_record_never_carries_the_epoch(self):
+        # Ruling R20: CMake writes no epoch, so an Arch epoch alone is no move, and the reported
+        # available version is the one a rebuild would record.
+        self.assertEqual(self.stale(kdecoration="1:6.8.4-1"), [])
+        self.assertEqual(self.stale(kdecoration="1:6.8.3-1"),
+                         [("decoration", "kdecoration", "6.8.4", "6.8.3")])
+
     def test_an_exact_row_for_every_part(self):
         table = load_records("*\tqt\tqt6-base\texact\n")
         self.assertEqual(stale_records(self.m, table, {"qt6-base": "6.12.2-1"}),
@@ -376,7 +383,7 @@ class WriteManifestTest(unittest.TestCase):
                 "--target", target, "--signing", signing, "--set", "157"]
         for name, value in self.inputs.items():
             path = self.tmp / f"{name}.json"
-            path.write_text(json.dumps(value))
+            path.write_text(value if isinstance(value, str) else json.dumps(value))
             args += [f"--{name}", str(path)]
         args += ["--image", self.d["image"], "--run-url", self.d["run_url"], str(self.pkgdir)]
         return subprocess.run(args, capture_output=True, text=True)
@@ -409,6 +416,13 @@ class WriteManifestTest(unittest.TestCase):
         # pins.sh prints {"pins": {...}, "built_against": {...}}; a bare pins object is refused.
         self.inputs["pins"] = self.d["pins"]
         self.assertRefusedWith(self.run_script(), "--pins")
+
+    def test_refuses_a_repeated_key_in_an_input(self):
+        # The same refusal as load(): json.loads alone would keep the last recipes silently.
+        text = json.dumps(self.d["sources"])
+        self.inputs["sources"] = (text[:-1] + ', "recipes": '
+                                  + json.dumps(self.d["sources"]["recipes"]) + "}")
+        self.assertRefusedWith(self.run_script(), "--sources: recipes: given twice")
 
     def test_refuses_an_incomplete_set(self):
         (self.pkgdir / "plasma-fusion-style-0.9.1-157-x86_64.pkg.tar.zst").unlink()

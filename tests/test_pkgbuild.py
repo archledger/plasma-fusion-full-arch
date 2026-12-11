@@ -57,6 +57,10 @@ class StaticPkgbuildTest(unittest.TestCase):
             # bash never assigns these: only a trailing comment names the variable.
             ":;:;:;:;(a b) # pkgname=(c)\npkgver=1\n",
             "pkgname=(a)\n:;:;:;:3 # pkgver=2\n",
+            # Expansions that assign: bash adds pkgname[9]=evil, or sets an unset pkgver.
+            PLAIN + ": ${pkgname[9]:=evil}\n",
+            PLAIN + ": ${pkgver:=2}\n",
+            PLAIN + ": ${pkgver=2}\n",
         ):
             self.assertRefused(text)
 
