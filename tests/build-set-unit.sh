@@ -289,13 +289,22 @@ rm -f "$w"
 EOF
   cat >"$d/tools/tests/packages/arch-full-pins.sh" <<'EOF'
 #!/bin/bash
-# arch-full-pins.sh PKGDIR: notes what it found in PKGDIR, skips one case, exits as a knob says.
+# arch-full-pins.sh PKGDIR: notes what it found, with optional output changes and failure.
 echo "arch-full-pins.sh $*" >>"$FAKE/log/calls"
 if [ -f "$1/set.json" ]; then
   python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["signing"])' \
     "$1/set.json" >"$FAKE/log/pins-saw-signing"
 fi
 ls "$1" >"$FAKE/log/pins-saw-files"
+if [ -f "$FAKE/knobs/pins-output-change" ]; then
+  packages=("$1"/plasma-fusion-full-*.pkg.tar.zst)
+  case "$(<"$FAKE/knobs/pins-output-change")" in
+    package) printf 'extra bytes\n' >>"${packages[0]}" || exit 99 ;;
+    manifest) printf '\n' >>"$1/set.json" || exit 99 ;;
+    add-package) cp -- "${packages[0]}" "$1/extra.pkg.tar.zst" || exit 99 ;;
+    remove-package) rm -- "${packages[0]}" || exit 99 ;;
+  esac
+fi
 echo "  SKIP check_epoch_member_not_refused_inside_the_series: no member held by a conflict" \
   "has an epoch"
 echo "arch-full-pins: ok (13 checks; cases skipped in" \
@@ -804,6 +813,26 @@ check_pins_check_output_kept() {
   expect_exit 1 "arch-full-pins.sh" "exit 1" || return 0
 }
 
+check_pins_cannot_change_package_bytes() {
+  echo package >"$F/knobs/pins-output-change"
+  expect_exit 1 "arch-full-pins.sh changed the set"
+}
+
+check_pins_cannot_change_the_manifest() {
+  echo manifest >"$F/knobs/pins-output-change"
+  expect_exit 1 "arch-full-pins.sh changed the set"
+}
+
+check_pins_cannot_add_a_package() {
+  echo add-package >"$F/knobs/pins-output-change"
+  expect_exit 1 "arch-full-pins.sh changed the set"
+}
+
+check_pins_cannot_remove_a_package() {
+  echo remove-package >"$F/knobs/pins-output-change"
+  expect_exit 1 "arch-full-pins.sh changed the set"
+}
+
 # stamp.sh full gets this set's kwin-fusion (pkgver-of-tag of the kwin tag, at pkgrel R), and
 # pins.sh and stamp.sh full read the login check of the Plasma Fusion commit.
 check_metapackage_stamped_with_this_sets_kwin() {
@@ -974,6 +1003,10 @@ CHECKS=(
   check_debug_packages_excluded
   check_manifest_written_before_the_pins_check
   check_pins_check_output_kept
+  check_pins_cannot_change_package_bytes
+  check_pins_cannot_change_the_manifest
+  check_pins_cannot_add_a_package
+  check_pins_cannot_remove_a_package
   check_metapackage_stamped_with_this_sets_kwin
   check_kwin_fusion_replaces_kwin_before_plasma_fusion_builds
   check_installs_missing_depends_but_not_the_sets_own

@@ -53,7 +53,7 @@
 #      the manifest's records.
 #  11. The metapackage stamped and built as builder; bin/write-manifest.py writes OUT/set.json;
 #      then arch-full-pins.sh OUT, which reads the pins from set.json, checks pacman's behaviour
-#      with them; its output, SKIP lines included, goes to OUT/pins-check.log.
+#      with them and logs to OUT/pins-check.log. The manifest and upload packages must not change.
 #
 # Sourced with BUILD_SET_LIB=1, it only defines its functions and settings
 # (tests/build-set-unit.sh).
@@ -629,12 +629,28 @@ write_manifest() {
     --run-url "$RUN_URL" "$OUT" || die 1 "write-manifest.py refused the set"
 }
 
+set_output_sha256() (
+  export LC_ALL=C GLOBSORT=name
+  local file
+  local -a files
+  [ ! -L "$OUT" ] && [ -d "$OUT" ] || die 1 "$OUT is not a directory or is a symlink"
+  shopt -s nullglob
+  files=("$OUT/set.json" "$OUT"/*.pkg.tar.zst)
+  for file in "${files[@]}"; do
+    [ ! -L "$file" ] && [ -f "$file" ] || die 1 "$file is not a regular file or is a symlink"
+  done
+  sha256sum -- "${files[@]}"
+)
+
 check_pins() {
-  local rc=0
+  local before after rc=0
+  before=$(set_output_sha256) || die 1 "cannot hash the set before arch-full-pins.sh"
   bash "$(recipe tools/tests/packages/arch-full-pins.sh)" "$OUT" 2>&1 |
     tee "$OUT/pins-check.log" || rc=$?
   [ "$rc" = 0 ] || die 1 "pacman does not hold the set as its pins say (arch-full-pins.sh" \
     "exit $rc; $OUT/pins-check.log)"
+  after=$(set_output_sha256) || die 1 "cannot hash the set after arch-full-pins.sh"
+  [ "$before" = "$after" ] || die 1 "arch-full-pins.sh changed the set's packages or set.json"
 }
 
 main() {

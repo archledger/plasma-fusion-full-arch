@@ -124,8 +124,10 @@ own exit code in the log:
 - 6: a library the set links resolves to nothing, or comes from a Qt module that its package
   does not pin.
 
-Then `arch-full-pins.sh` checks how pacman treats the set's pins. The cases it skipped are listed
-in the job summary. The artifacts are `set-<R>` (the nine packages and `set.json`) and `debug-<R>`.
+Then `arch-full-pins.sh` reads `set.json` and checks how pacman treats the set's pins. The build
+compares the names and SHA-256 digests of `set.json` and the upload packages before and after this
+check; it fails if they differ or cannot be hashed. The cases it skipped are listed in the job
+summary. The artifacts are `set-<R>` (the nine packages and `set.json`) and `debug-<R>`.
 
 A second job, `attest`, records one build-provenance attestation naming every package. It is
 the only job with `id-token: write`, and it checks nothing out and builds nothing: it downloads
