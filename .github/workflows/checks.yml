@@ -30,9 +30,18 @@ jobs:
     container: docker.io/library/archlinux:base
     steps:
       - name: Install the tests' tools (checkout runs inside the container)
-        run: >-
-          pacman -Syu --noconfirm --needed git python python-yaml github-cli gnupg shellcheck
-          >/dev/null
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git python python-yaml github-cli gnupg shellcheck \
+            >/dev/null
+          # The versions the tests ran with (sed, not head, reads all of the output, so the
+          # version command never gets SIGPIPE under pipefail).
+          python --version
+          python -c 'import yaml; print("PyYAML", yaml.__version__)'
+          git --version
+          gh --version | sed -n 1p
+          gpg --version | sed -n 1p
+          shellcheck --version | sed -n 's/^version: /ShellCheck /p'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,13 +73,14 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           status=0
+          # Each tool's version before it runs (sed reads all of the output: no SIGPIPE).
           ruff --version
           ruff check --no-cache --output-format github || status=1
-          shellcheck --version | sed -n 's/^version: /shellcheck /p'
+          shellcheck --version | sed -n 's/^version: /ShellCheck /p'
           git ls-files -z '*.sh' | xargs -0 -r shellcheck -x || status=1
-          echo "actionlint $(actionlint -version | head -n 1)"
+          echo "actionlint $(actionlint -version | sed -n 1p)"
           actionlint -color || status=1
-          reuse --version
+          reuse --version | sed -n 1p
           reuse lint || status=1
           exit $status
 

@@ -11,9 +11,11 @@ CheckSelfTest feeds the checks synthetic workflows to show that each one catches
 
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import NamedTuple
+from unittest import mock
 
 import yaml
 
@@ -290,8 +292,46 @@ class PinTest(unittest.TestCase):
                          r"\Adocker\.io/library/archlinux@sha256:[0-9a-f]{64}\n?\Z")
 
     def test_never_sign_names_the_release_key(self):
-        self.assertEqual(self.read("keys/never-sign.fpr").split(),
-                         ["F35053398E3C80FE20891B82C10B8492BD7F30C6"])
+        # One fingerprint per line, the owner's release key first.
+        lines = self.read("keys/never-sign.fpr").splitlines()
+        for line in lines:
+            self.assertRegex(line, r"\A[0-9A-F]{40}\Z")
+        self.assertEqual(len(lines), len(set(lines)), "a fingerprint is listed twice")
+        self.assertEqual(lines[:1], ["F35053398E3C80FE20891B82C10B8492BD7F30C6"])
+
+
+class NeverSignSelfTest(unittest.TestCase):
+    """PinTest's never-sign test, run against keys/never-sign.fpr files written here."""
+
+    RELEASE = "F35053398E3C80FE20891B82C10B8492BD7F30C6"
+    OTHER = "0123456789ABCDEF0123456789ABCDEF01234567"
+
+    def passes(self, text: str) -> bool:
+        with tempfile.TemporaryDirectory() as root:
+            (Path(root) / "keys").mkdir()
+            (Path(root) / "keys" / "never-sign.fpr").write_text(text, encoding="utf-8")
+            with mock.patch.object(sys.modules[__name__], "ROOT", Path(root)):
+                result = unittest.TestResult()
+                PinTest("test_never_sign_names_the_release_key").run(result)
+        return result.wasSuccessful()
+
+    def test_accepted(self):
+        for what, text in [("the release key alone", f"{self.RELEASE}\n"),
+                           ("a second fingerprint", f"{self.RELEASE}\n{self.OTHER}\n")]:
+            with self.subTest(what):
+                self.assertTrue(self.passes(text))
+
+    def test_refused(self):
+        release, other = self.RELEASE, self.OTHER
+        for what, text in [("no release key", f"{other}\n"),
+                           ("the release key not first", f"{other}\n{release}\n"),
+                           ("an empty file", ""),
+                           ("lower-case hex", f"{release}\n{other.lower()}\n"),
+                           ("a short line", f"{release}\n{other[:39]}\n"),
+                           ("a blank line", f"{release}\n\n{other}\n"),
+                           ("a fingerprint twice", f"{release}\n{other}\n{other}\n")]:
+            with self.subTest(what):
+                self.assertFalse(self.passes(text))
 
 
 # A workflow that passes every check, and changes that each break one rule. SHA stands for a
