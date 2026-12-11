@@ -1,0 +1,213 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Builds one full-profile set (kwin-fusion, the seven Plasma Fusion packages and the
+# plasma-fusion-full metapackage) in fork CI's Arch image, and hands it on as an artifact.
+#
+# - build: no secret and no environment. The image is archledger/kwin's Containerfile.arch at the
+#   requested kwin commit, built on image.ref's digest-pinned base. bin/build-set.sh runs in it
+#   with its arguments only: the container gets nothing of the runner's environment, so the
+#   sources' build code never reaches the job's tokens. The job holds id-token and attestations
+#   write (GitHub grants them per job) for its attestation step alone, which runs on the runner
+#   afterwards. Artifacts: set-<R>, the packages and set.json, kept 90 days, the most a public
+#   repository allows, since a promotion publishes it; debug-<R>, the debug packages, 14 days.
+#
+# R, the set number and every package's pkgrel, is the run number + 100 (PKGREL_BASE). The run's
+# name carries the request, which the watch reads to find a build already asked for:
+#   <kind> <target> <signing> kwin <commit> pf <commit> recipes <commit|default> expect <text|->
+#
+#   gh workflow run build.yml -R archledger/plasma-fusion-full-arch -f kind=candidate \
+#     -f target=testing -f signing=repo -f kwin_tag=v6.8.5-pf1 -f kwin_commit=<40 hex> \
+#     -f pf_commit=<40 hex> [-f pf_tag=v0.9.1] [-f recipes_commit=<40 hex>] \
+#     [-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2']
+
+name: build
+run-name: >-
+  ${{ inputs.kind }} ${{ inputs.target }} ${{ inputs.signing }}
+  kwin ${{ inputs.kwin_commit }} pf ${{ inputs.pf_commit }}
+  recipes ${{ inputs.recipes_commit || 'default' }} expect ${{ inputs.expect || '-' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "candidate: from the commits, for the lanes; rebuild: from the signed tags"
+        type: choice
+        options: [candidate, rebuild]
+        required: true
+      target:
+        description: "Arch repositories built against (a rebuild: extra only)"
+        type: choice
+        options: [extra, testing, kde-unstable]
+        required: true
+      signing:
+        description: "repo: the repository key; throwaway: a trial key (never for live)"
+        type: choice
+        options: [repo, throwaway]
+        required: true
+      kwin_tag:
+        description: "The fork's tag vX.Y.Z-pfN (a candidate's need not exist yet)"
+        type: string
+        required: true
+      kwin_commit:
+        description: "archledger/kwin commit (40 hex)"
+        type: string
+        required: true
+      pf_commit:
+        description: "archledger/plasma-fusion commit of Plasma Fusion (40 hex)"
+        type: string
+        required: true
+      pf_tag:
+        description: "Plasma Fusion's tag v<pkgver> (a rebuild needs it)"
+        type: string
+        default: ""
+      recipes_commit:
+        description: "archledger/plasma-fusion commit of the recipes (empty: recipes.ref)"
+        type: string
+        default: ""
+      expect:
+        description: "Versions the build root must have: NAME=VERSION, sorted, single-spaced"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: "build"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      id-token: write # the attestation's signing certificate (Sigstore, through GitHub's OIDC)
+      attestations: write # storing the attestation in this repository
+    env:
+      PKGREL_BASE: 100
+    steps:
+      - name: The set number
+        id: set
+        run: |
+          set -euo pipefail
+          r=$((GITHUB_RUN_NUMBER + PKGREL_BASE))
+          echo "r=$r" >>"$GITHUB_OUTPUT"
+          echo "Set $r: every package at pkgrel $r." >>"$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: The commits (the recipes from recipes.ref unless the request names them)
+        id: commits
+        env:
+          KWIN_COMMIT: ${{ inputs.kwin_commit }}
+          PF_COMMIT: ${{ inputs.pf_commit }}
+          RECIPES_COMMIT: ${{ inputs.recipes_commit }}
+        run: |
+          set -euo pipefail
+          recipes=${RECIPES_COMMIT:-$(cat recipes.ref)}
+          # Checked here too, before a checkout could follow a branch name instead.
+          for c in "$KWIN_COMMIT" "$PF_COMMIT" "$recipes"; do
+            if ! [[ $c =~ ^[0-9a-f]{40}$ ]]; then
+              echo "'$c' is not a full commit (40 lowercase hex)" >&2
+              exit 2
+            fi
+          done
+          echo "recipes=$recipes" >>"$GITHUB_OUTPUT"
+
+      - name: Room for the image and the build (the runner's preinstalled toolchains are not used)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache \
+            /usr/local/share/boost
+          df -h / "$RUNNER_TEMP"
+
+      - name: Fork CI's image definition at the kwin commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: archledger/kwin
+          ref: ${{ inputs.kwin_commit }}
+          path: kwin
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
+      - name: Plasma Fusion, with every commit (the recipes and Plasma Fusion's own)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: archledger/plasma-fusion
+          ref: ${{ steps.commits.outputs.recipes }}
+          path: plasma-fusion
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fork CI's Arch image, on image.ref's digest-pinned base
+        run: |
+          set -euo pipefail
+          podman --version
+          podman build --from "$(cat image.ref)" -t plasma-fusion-full-build \
+            -f kwin/.github/ci/Containerfile.arch kwin/.github/ci
+
+      - name: Build the set (bin/build-set.sh, in the image)
+        env:
+          KIND: ${{ inputs.kind }}
+          TARGET: ${{ inputs.target }}
+          SIGNING: ${{ inputs.signing }}
+          KWIN_TAG: ${{ inputs.kwin_tag }}
+          KWIN_COMMIT: ${{ inputs.kwin_commit }}
+          PF_COMMIT: ${{ inputs.pf_commit }}
+          PF_TAG: ${{ inputs.pf_tag }}
+          EXPECT: ${{ inputs.expect }}
+          RECIPES: ${{ steps.commits.outputs.recipes }}
+          SET: ${{ steps.set.outputs.r }}
+        run: |
+          set -euo pipefail
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          mkdir out
+          args=(--kind "$KIND" --target "$TARGET" --signing "$SIGNING" --pkgrel "$SET"
+            --kwin-tag "$KWIN_TAG" --kwin-commit "$KWIN_COMMIT" --pf-commit "$PF_COMMIT"
+            --recipes-commit "$RECIPES" --pf-repo /repo/plasma-fusion --expect "$EXPECT"
+            --run-url "$run_url" --out /out)
+          if [ -n "$PF_TAG" ]; then args+=(--pf-tag "$PF_TAG"); fi
+          # Only these arguments cross into the container, which sees the checkout read-only and
+          # writes the set to out/.
+          podman run --rm -v "$PWD:/repo:ro,z" -v "$PWD/out:/out:rw,z" plasma-fusion-full-build \
+            bash /repo/bin/build-set.sh "${args[@]}"
+
+      - name: One build-provenance attestation naming every package of the set
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.pkg.tar.zst
+
+      - name: The set, for the publish jobs and a later promotion
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: set-${{ steps.set.outputs.r }}
+          path: |
+            out/*.pkg.tar.zst
+            out/set.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: The debug packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debug-${{ steps.set.outputs.r }}
+          path: out/debug/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Summary (the packages, and the cases the pins check skipped)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          {
+            for f in out/*.pkg.tar.zst; do
+              if [ -f "$f" ]; then echo "- ${f#out/}"; fi
+            done
+            if [ -f out/pins-check.log ]; then
+              echo
+              echo "pacman's check of the pins (arch-full-pins.sh), cases skipped:"
+              echo '```'
+              grep 'SKIP ' out/pins-check.log || echo none
+              echo '```'
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"

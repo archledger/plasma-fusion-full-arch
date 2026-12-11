@@ -22,10 +22,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 
-# The jobs that must exist, by workflow file. Empty until the workflows that publish arrive:
-# build.yml gains build, then publish-throwaway, publish-repo and report; watch.yml gains check,
-# dispatch, promote and report.
-EXPECTED_JOBS: dict[str, tuple[str, ...]] = {}
+# The jobs that must exist, by workflow file. build.yml has build, and gains publish-throwaway,
+# publish-repo and report; watch.yml gains check, dispatch, promote and report.
+EXPECTED_JOBS: dict[str, tuple[str, ...]] = {"build.yml": ("build",)}
 
 # The kind of each job named above, by job name, for the job tests' non-vacuity rule.
 KINDS: dict[str, frozenset[str]] = {
@@ -66,6 +65,26 @@ INHERIT = "secrets: inherit"
 RECIPE_RUN = re.compile(r"\b(makepkg|podman)\b|\b(build-set|stamp|pins)\.sh\b")
 CLONE_RUN = re.compile(r"\bgit\s+clone\b|\bgh\s+repo\s+clone\b")
 THIS_REPOSITORY = "${{ github.repository }}"
+
+# The build job (build.yml): the image, the container's environment, the attestation and the set
+# artifact that a promotion publishes.
+BUILD_WORKFLOW, BUILD_JOB = "build.yml", "build"
+ATTEST = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
+# The set's packages: build-set.sh's output directory, out/, without debug/ below it.
+SUBJECT_PATH = "out/*.pkg.tar.zst"
+SET_RETENTION_DAYS = 90  # the most a public repository allows (pre-flight R7)
+# podman build's --from naming image.ref's digest-pinned base.
+PINNED_BASE = re.compile(r"""--from[ =]+"\$\((?:cat |< ?)image\.ref\)\"""")
+# The options that hand the runner's environment to a container: all of it, a file of it, or
+# one variable (-e NAME, -e NAME=VALUE, --env NAME, --env=NAME=VALUE, any quoting).
+ENV_HOST = re.compile(r"--env-host\b|--env-file\b")
+ENV_OPTION = re.compile(r"""(?:^|\s)(?:-e|--env)(?:=|\s+)(['"]?)([^\s'"=]+)""")
+# Variables that carry the runner's tokens; a wildcard (-e 'ACTIONS*') passes many at once.
+RUNNER_TOKEN = re.compile(r"ACTIONS_|GITHUB_TOKEN|\*")
+# A name read from a variable cannot be checked, so it is refused too.
+COMPUTED_NAME = re.compile(r"[$`]")
+RUN_NAME_PARTS = ("inputs.recipes_commit || 'default'", "inputs.expect || '-'",
+                  "inputs.signing")
 
 
 class Workflow(NamedTuple):
@@ -277,6 +296,108 @@ def check_publishing_environment(workflows, expected):
     return examined, problems + unexamined("publishing", examined, expected)
 
 
+def build_job(workflows):
+    """build.yml's build job, or None."""
+    for wf, job_id, job in jobs(workflows):
+        if (wf.name, job_id) == (BUILD_WORKFLOW, BUILD_JOB):
+            return job
+    return None
+
+
+def script(step: dict) -> str:
+    """A step's run: script without its comment lines."""
+    lines = str(step.get("run") or "").splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+def build_steps(workflows):
+    """The examined set and the build job's steps; a missing job is one problem."""
+    job = build_job(workflows)
+    if job is None:
+        return set(), None, [f"{BUILD_WORKFLOW}: no job {BUILD_JOB}"]
+    return {(BUILD_WORKFLOW, BUILD_JOB)}, job.get("steps") or [], []
+
+
+def check_build_image(workflows, expected=None):
+    examined, steps, problems = build_steps(workflows)
+    if steps is None:
+        return examined, problems
+    builds = [s for s in steps if re.search(r"\bpodman\s+build\b", script(s))]
+    if not builds:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs podman build")
+    for step in builds:
+        # Each command line, its backslash continuations joined.
+        for line in script(step).replace("\\\n", " ").splitlines():
+            if re.search(r"\bpodman\s+build\b", line) and not PINNED_BASE.search(line):
+                problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: podman build without "
+                                f'--from "$(cat image.ref)": {" ".join(line.split())}')
+    return examined, problems
+
+
+def check_build_container_env(workflows, expected=None):
+    examined, steps, problems = build_steps(workflows)
+    if steps is None:
+        return examined, problems
+    runs = [s for s in steps if re.search(r"\bpodman\s+run\b", script(s))]
+    if not runs:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs podman run")
+    for step in runs:
+        text = script(step)
+        for m in ENV_HOST.finditer(text):
+            problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: podman run with {m.group(0)}")
+        for m in ENV_OPTION.finditer(text):
+            name = m.group(2)
+            if RUNNER_TOKEN.search(name) or COMPUTED_NAME.search(name):
+                problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: podman run passes {name}")
+    return examined, problems
+
+
+def check_build_attestation(workflows, expected=None):
+    examined, steps, problems = build_steps(workflows)
+    if steps is None:
+        return examined, problems
+    attest = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(ATTEST)]
+    built = [i for i, s in enumerate(steps) if "build-set.sh" in script(s)]
+    if len(attest) != 1:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: {len(attest)} steps use {ATTEST}, not 1")
+    if not built:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs build-set.sh")
+    if attest and built and attest[0] < built[-1]:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: the attestation comes before "
+                        "build-set.sh")
+    for i in attest:
+        subject = (steps[i].get("with") or {}).get("subject-path")
+        if subject != SUBJECT_PATH:
+            problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: subject-path {subject!r}, "
+                            f"not {SUBJECT_PATH!r}")
+    return examined, problems
+
+
+def check_set_artifact(workflows, expected=None):
+    examined, steps, problems = build_steps(workflows)
+    if steps is None:
+        return examined, problems
+    uploads = [s.get("with") or {} for s in steps
+               if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    sets = [w for w in uploads if str(w.get("name", "")).startswith("set-")]
+    if len(sets) != 1:
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: {len(sets)} set-<R> uploads, not 1")
+    for w in sets:
+        if str(w.get("retention-days")) != str(SET_RETENTION_DAYS):
+            problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: set-<R> is kept "
+                            f"{w.get('retention-days')!r} days, not {SET_RETENTION_DAYS}")
+    return examined, problems
+
+
+def check_run_name(workflows, expected=None):
+    for wf in workflows:
+        if wf.name == BUILD_WORKFLOW:
+            run_name = str(wf.doc.get("run-name", ""))
+            return {(wf.name, "*")}, [f"{wf.name}: run-name {run_name!r} lacks {part!r}"
+                                      for part in RUN_NAME_PARTS if part not in run_name]
+    return set(), [f"{BUILD_WORKFLOW} is missing"]
+
+
 def show(test: str, examined) -> None:
     names = ", ".join(wf if job == "*" else f"{wf}:{job}" for wf, job in sorted(examined))
     names = names or "none"
@@ -314,6 +435,24 @@ class WorkflowTest(unittest.TestCase):
         # The environment's branch policy (main only) is a repository setting the workflow
         # cannot show; it was read back when the environment was made.
         self.run_check(check_publishing_environment)
+
+    def test_build_uses_the_pinned_image(self):
+        self.run_check(check_build_image)
+
+    def test_build_container_gets_no_runner_tokens(self):
+        # The job holds id-token: write for its attestation; the sources' build code runs in a
+        # container that gets the arguments only (README: what an attestation proves).
+        self.run_check(check_build_container_env)
+
+    def test_build_attests_every_package(self):
+        self.run_check(check_build_attestation)
+
+    def test_set_artifact_kept_for_promotion(self):
+        self.run_check(check_set_artifact)
+
+    def test_run_name_has_defaults(self):
+        # The watch reads a request back from the run's name (Task 11, rule 9).
+        self.run_check(check_run_name)
 
     def test_check_names_run_on_every_pull_request(self):
         found = {wf.name: wf.doc for wf in load_workflows()}
@@ -552,6 +691,116 @@ class CheckSelfTest(unittest.TestCase):
     def test_no_job_examined_passes_while_none_is_expected(self):
         found = self.problems("name: x\npermissions:\n  contents: read\n", {})
         self.assertEqual({k: v for k, v in found.items() if v}, {})
+
+
+# A build job that passes the build checks, and changes that each break one rule.
+GOOD_BUILD = f"""\
+name: build
+run-name: >-
+  ${{{{ inputs.kind }}}} ${{{{ inputs.target }}}} ${{{{ inputs.signing }}}}
+  recipes ${{{{ inputs.recipes_commit || 'default' }}}} expect ${{{{ inputs.expect || '-' }}}}
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - run: |
+          podman build --from "$(cat image.ref)" -t img \\
+            -f kwin/.github/ci/Containerfile.arch kwin/.github/ci
+      - env:
+          KIND: ${{{{ inputs.kind }}}}
+        run: |
+          # Nothing of the runner's environment, such as GITHUB_TOKEN, crosses.
+          podman run --rm -v "$PWD:/repo:ro" -v "$PWD/out:/out" img \\
+            bash /repo/bin/build-set.sh --kind "$KIND" --out /out
+      - uses: {ATTEST} # v4.2.2
+        with:
+          subject-path: out/*.pkg.tar.zst
+      - uses: actions/upload-artifact@{SHA} # v7.0.2
+        with:
+          name: set-157
+          path: out/*.pkg.tar.zst
+          retention-days: 90
+      - uses: actions/upload-artifact@{SHA} # v7.0.2
+        with:
+          name: debug-157
+          path: out/debug/
+          retention-days: 14
+"""
+BUILD_CHECKS = {
+    "image": check_build_image,
+    "env": check_build_container_env,
+    "attestation": check_build_attestation,
+    "artifact": check_set_artifact,
+    "run-name": check_run_name,
+}
+RUN_LINE = '  podman run --rm -v "$PWD:/repo:ro"'
+# (what changes, text replaced, replacement, the build checks that must now fail)
+BUILD_BREAKS = [
+    ("an unpinned base", '--from "$(cat image.ref)" ', "", {"image"}),
+    ("another base", '"$(cat image.ref)"', "docker.io/library/archlinux:latest", {"image"}),
+    ("a second, unpinned podman build", "      - env:\n",
+     "      - run: podman build -t other kwin/.github/ci\n      - env:\n", {"image"}),
+    ("no podman build", "podman build --from", "buildah bud --from", {"image"}),
+    ("--env-host", RUN_LINE, "  podman run --env-host --rm -v \"$PWD:/repo:ro\"", {"env"}),
+    ("--env-file", RUN_LINE, "  podman run --env-file=/tmp/e --rm -v \"$PWD:/repo:ro\"",
+     {"env"}),
+    ("-e ACTIONS_ID_TOKEN_REQUEST_TOKEN", RUN_LINE,
+     "  podman run -e ACTIONS_ID_TOKEN_REQUEST_TOKEN --rm -v \"$PWD:/repo:ro\"", {"env"}),
+    ("--env=GITHUB_TOKEN=…", RUN_LINE,
+     "  podman run --env=GITHUB_TOKEN=\"$T\" --rm -v \"$PWD:/repo:ro\"", {"env"}),
+    ("--env ACTIONS_RUNTIME_TOKEN on a continuation line", '-v "$PWD/out:/out" img',
+     '-v "$PWD/out:/out" \\\n            --env \'ACTIONS_RUNTIME_TOKEN\' img', {"env"}),
+    ("a wildcard", RUN_LINE, "  podman run -e 'ACT*' --rm -v \"$PWD:/repo:ro\"", {"env"}),
+    ("a computed name", RUN_LINE, "  podman run -e \"$NAME\" --rm -v \"$PWD:/repo:ro\"", {"env"}),
+    ("no podman run", "podman run --rm", "docker run --rm", {"env"}),
+    ("no attestation", f"      - uses: {ATTEST} # v4.2.2\n        with:\n"
+     "          subject-path: out/*.pkg.tar.zst\n", "", {"attestation"}),
+    ("a second attestation", "          retention-days: 14\n",
+     f"          retention-days: 14\n      - uses: {ATTEST} # v4.2.2\n        with:\n"
+     "          subject-path: out/*.pkg.tar.zst\n", {"attestation"}),
+    ("the debug packages attested", "subject-path: out/*.pkg.tar.zst",
+     "subject-path: out/**/*.pkg.tar.zst", {"attestation"}),
+    ("the attestation before the build", "      - env:\n          KIND",
+     f"      - uses: {ATTEST} # v4.2.2\n        with:\n          subject-path: x\n"
+     "      - env:\n          KIND", {"attestation"}),
+    ("the set kept 30 days", "retention-days: 90", "retention-days: 30", {"artifact"}),
+    ("no set artifact", "name: set-157", "name: packages-157", {"artifact"}),
+    ("recipes without its default", "inputs.recipes_commit || 'default'",
+     "inputs.recipes_commit", {"run-name"}),
+    ("expect without its default", "inputs.expect || '-'", "inputs.expect", {"run-name"}),
+    ("no signing in the run's name", " ${{ inputs.signing }}", "", {"run-name"}),
+    ("the build job renamed", "  build:\n", "  compile:\n",
+     {"image", "env", "attestation", "artifact"}),
+]
+
+
+class BuildCheckSelfTest(unittest.TestCase):
+    def problems(self, text: str) -> dict[str, list[str]]:
+        workflows = [parse(BUILD_WORKFLOW, text)]
+        return {name: check(workflows)[1] for name, check in BUILD_CHECKS.items()}
+
+    def test_good_build_passes_every_check(self):
+        self.assertEqual({k: v for k, v in self.problems(GOOD_BUILD).items() if v}, {})
+
+    def test_each_break_fails_its_checks(self):
+        for what, old, new, failing in BUILD_BREAKS:
+            with self.subTest(what):
+                self.assertEqual(GOOD_BUILD.count(old), 1, old)
+                found = self.problems(GOOD_BUILD.replace(old, new))
+                self.assertEqual({k for k, v in found.items() if v}, failing, found)
+
+    def test_the_good_build_passes_the_job_checks_too(self):
+        workflows = [parse(BUILD_WORKFLOW, GOOD_BUILD)]
+        for name, check in CHECKS.items():
+            with self.subTest(name):
+                self.assertEqual(check(workflows, {BUILD_WORKFLOW: (BUILD_JOB,)})[1], [])
 
 
 if __name__ == "__main__":

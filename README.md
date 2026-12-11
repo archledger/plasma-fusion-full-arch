@@ -10,11 +10,11 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. So far this repository holds its pins, its checks, and the code the
-workflows will share (`arch_repo/`): it reads a set's manifest, compares versions as pacman does,
-reads a PKGBUILD's package names without running it, and checks the owner's signed tags. The
-build, publish and watch workflows come next. Nothing is published yet, and the repository key
-does not exist.
+Status: being set up. So far this repository holds its pins, its checks, the code the workflows
+share (`arch_repo/`), and the build workflow, which builds one set and keeps it as an artifact.
+The shared code reads a set's manifest, compares versions as pacman does, reads a PKGBUILD's
+package names without running it, and checks the owner's signed tags. The publish and watch
+workflows come next. Nothing is published yet, and the repository key does not exist.
 
 ## Why a separate repository
 
@@ -92,7 +92,35 @@ gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
 
 `target` is `extra`, `testing` or `kde-unstable`. `kwin_tag` names the fork version; for a
 candidate the tag need not exist yet. Add `-f pf_tag=v<A.B.C>` or `-f recipes_commit=<40 hex>`
-when needed.
+when needed. A rebuild (`kind=rebuild`) needs both tags, target `extra` and `signing=repo`.
+`expect` (`-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2'`) names versions the build root
+must have; a mirror behind them fails the build, and the next watch asks again.
+
+## Building a set
+
+`build.yml`'s `build` job builds fork CI's Arch image, archledger/kwin's
+`.github/ci/Containerfile.arch` at the requested kwin commit, on `image.ref`'s pinned base. In it,
+`bin/build-set.sh` builds the nine packages as the unprivileged user `builder`. The recipes come
+from the recipes commit, and Plasma Fusion's PKGBUILD and login check from the Plasma Fusion
+commit. `bin/repos.sh` enables the target's Arch repositories in the Arch wiki's order. The job
+holds no secret, and the container gets the script's arguments and nothing of the runner's
+environment.
+
+Before it writes the manifest `set.json`, the build checks the set. Each check that fails has its
+own exit code in the log:
+
+- 2: the request (a rebuild against `testing`, a short commit, a `pf_tag` that does not name the
+  PKGBUILD's version);
+- 3: the build root lacks an `expect` version, or moved during the build;
+- 4: a part's built-against record has no `records.tsv` row, or the navigation part was not built
+  against kwin-fusion;
+- 5: a checkout is not the requested commit, makepkg's `?signed` check of a tag failed, or
+  `keys/release-signing-key.asc` is not the owner's release key;
+- 6: a library the set links resolves to nothing, or comes from a Qt module that its package
+  does not pin.
+
+Then `arch-full-pins.sh` checks how pacman treats the set's pins. The cases it skipped are listed
+in the job summary. The artifacts are `set-<R>` (the nine packages and `set.json`) and `debug-<R>`.
 
 ## When something fails
 
