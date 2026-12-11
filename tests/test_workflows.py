@@ -10,6 +10,7 @@ CheckSelfTest feeds the checks synthetic workflows to show that each one catches
 """
 
 import re
+import shlex
 import sys
 import tempfile
 import unittest
@@ -22,14 +23,17 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 
-# The jobs that must exist, by workflow file. build.yml has build, and gains publish-throwaway,
-# publish-repo and report; watch.yml gains check, dispatch, promote and report.
-EXPECTED_JOBS: dict[str, tuple[str, ...]] = {"build.yml": ("build",)}
+# The jobs that must exist, by workflow file. build.yml has build and attest, and gains
+# publish-throwaway, publish-repo and report; watch.yml gains check, dispatch, promote and report.
+EXPECTED_JOBS: dict[str, tuple[str, ...]] = {"build.yml": ("build", "attest")}
 
 # The kind of each job named above, by job name, for the job tests' non-vacuity rule.
 KINDS: dict[str, frozenset[str]] = {
-    # Builds source: no secret, no environment.
+    # Builds source: no secret, no environment, and only contents: read.
     "source-building": frozenset({"build"}),
+    # Attests a build's packages: no secret, no environment, nothing built or checked out
+    # (pre-flight ruling R21).
+    "attesting": frozenset({"attest"}),
     # Runs in the environment repo-signing.
     "signing": frozenset({"publish-throwaway", "publish-repo", "promote"}),
     # Names the repository key's secret.
@@ -41,13 +45,18 @@ KINDS: dict[str, frozenset[str]] = {
 ENVIRONMENT = "repo-signing"
 SIGNING_SECRET = "ARCH_REPO_SIGNING_KEY"
 PUBLISH_CONCURRENCY = {"group": "arch-repo-publish", "cancel-in-progress": False}
-BUILD_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
+# GitHub grants permissions per job. The build job runs recipes and podman build, so it holds no
+# id-token; the attest job holds the two the attestation needs, and builds nothing (R21).
+BUILD_PERMISSIONS = {"contents": "read"}
+ATTEST_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
 # The check names the main branch's ruleset requires (tests, DCO and attribution) and lint.
 CHECK_NAMES = {"checks.yml": {"tests", "lint"}, "commits.yml": {"DCO and attribution"}}
 
 # The only actions a job in the environment repo-signing may use: whatever runs there can reach
 # the signing key. Add one only with a review of what it runs.
 SIGNING_ACTIONS = frozenset({"actions/checkout", "actions/download-artifact"})
+# The only actions the attest job may use: it holds id-token: write.
+ATTEST_ACTIONS = frozenset({"actions/download-artifact", "actions/attest-build-provenance"})
 
 PINNED = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)[ \t]*(#.*)?$", re.MULTILINE)
@@ -64,15 +73,29 @@ WHOLE_CONTEXT = "the whole secrets context"
 INHERIT = "secrets: inherit"
 RECIPE_RUN = re.compile(r"\b(makepkg|podman)\b|\b(build-set|stamp|pins)\.sh\b")
 CLONE_RUN = re.compile(r"\bgit\s+clone\b|\bgh\s+repo\s+clone\b")
+# What the attest job's run: steps may not do: build, fetch, install or run a script.
+BUILD_RUN = re.compile(
+    r"\b(makepkg|podman|docker|buildah|cmake|ninja|make|meson|pacman|apt-get|git|gh|curl|wget"
+    r"|python3?|bash|sh|source)\b|\.(?:sh|py)\b|(?:^|[\s;&|(])(?:\.\s|\.{0,2}/\S)")
 THIS_REPOSITORY = "${{ github.repository }}"
 
-# The build job (build.yml): the image, the container's environment, the attestation and the set
-# artifact that a promotion publishes.
-BUILD_WORKFLOW, BUILD_JOB = "build.yml", "build"
+# build.yml: the build job (the image, the container's environment and mounts, the guard on its
+# output and the set artifact a promotion publishes) and the attest job.
+BUILD_WORKFLOW, BUILD_JOB, ATTEST_JOB = "build.yml", "build", "attest"
 ATTEST = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
-# The set's packages: build-set.sh's output directory, out/, without debug/ below it.
-SUBJECT_PATH = "out/*.pkg.tar.zst"
+DOWNLOAD = "actions/download-artifact@"
+UPLOAD = "actions/upload-artifact@"
+OUT = "out"  # build-set.sh's output directory on the runner
 SET_RETENTION_DAYS = 90  # the most a public repository allows (pre-flight R7)
+# The guard on a directory the container wrote or an artifact brought: anything but a regular
+# file or a directory (a symlink upload-artifact would follow, a FIFO) fails the job ...
+GUARD_TYPES = re.compile(r"\bfind\s+(\S+)\s+-mindepth\s+1\s+!\s+-type\s+f\s+!\s+-type\s+d\b")
+# ... and so does an entry the runner's user does not own (rootless podman maps the container's
+# other users to subordinate ids).
+GUARD_OWNER = re.compile(r"""\bfind\s+(\S+)\s+-mindepth\s+1\s+!\s+-user\s+"?\$\(id -u\)"?""")
+# The workspace, as a podman run step names it.
+WORKSPACE = ("$PWD", "${PWD}", "$GITHUB_WORKSPACE", "${GITHUB_WORKSPACE}")
+DIGITS_CHECK = re.compile(r"=~\s*\^\[0-9\]\+\$")
 # podman build's --from naming image.ref's digest-pinned base.
 PINNED_BASE = re.compile(r"""--from[ =]+"\$\((?:cat |< ?)image\.ref\)\"""")
 # The options that hand the runner's environment to a container: all of it, a file of it, or
@@ -296,52 +319,98 @@ def check_publishing_environment(workflows, expected):
     return examined, problems + unexamined("publishing", examined, expected)
 
 
-def build_job(workflows):
-    """build.yml's build job, or None."""
+def script(step: dict) -> str:
+    """A step's run: script without its comment lines, its backslash continuations joined."""
+    lines = str(step.get("run") or "").replace("\\\n", " ").splitlines()
+    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+
+def needs(job: dict) -> list[str]:
+    value = job.get("needs") or []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def check_attesting(workflows, expected):
+    examined, problems = set(), []
     for wf, job_id, job in jobs(workflows):
-        if (wf.name, job_id) == (BUILD_WORKFLOW, BUILD_JOB):
+        if job_id not in KINDS["attesting"]:
+            continue
+        examined.add((wf.name, job_id))
+        where = f"{wf.name}: {job_id}"
+        if secret_names(job):
+            problems.append(f"{where}: uses {described(secret_names(job))}")
+        if "environment" in job:
+            problems.append(f"{where}: has an environment")
+        if job.get("permissions") != ATTEST_PERMISSIONS:
+            problems.append(f"{where}: permissions {job.get('permissions')!r}")
+        if BUILD_JOB not in needs(job):
+            problems.append(f"{where}: does not need {BUILD_JOB}")
+        if "uses" in job:
+            problems.append(f"{where}: calls the reusable workflow {job['uses']}")
+        for step in job.get("steps") or []:
+            ref = str(step.get("uses", ""))
+            if ref and ref.split("@", 1)[0] not in ATTEST_ACTIONS:
+                problems.append(f"{where}: uses {ref}, not in ATTEST_ACTIONS")
+            m = BUILD_RUN.search(script(step))
+            if m:
+                problems.append(f"{where}: runs {m.group(0).strip()}")
+    return examined, problems + unexamined("attesting", examined, expected)
+
+
+def find_job(workflows, name):
+    """build.yml's job NAME, or None."""
+    for wf, job_id, job in jobs(workflows):
+        if (wf.name, job_id) == (BUILD_WORKFLOW, name):
             return job
     return None
 
 
-def script(step: dict) -> str:
-    """A step's run: script without its comment lines."""
-    lines = str(step.get("run") or "").splitlines()
-    return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
-
-
-def build_steps(workflows):
-    """The examined set and the build job's steps; a missing job is one problem."""
-    job = build_job(workflows)
+def job_steps(workflows, name=BUILD_JOB):
+    """The examined set and build.yml's job NAME's steps; a missing job is one problem."""
+    job = find_job(workflows, name)
     if job is None:
-        return set(), None, [f"{BUILD_WORKFLOW}: no job {BUILD_JOB}"]
-    return {(BUILD_WORKFLOW, BUILD_JOB)}, job.get("steps") or [], []
+        return set(), None, [f"{BUILD_WORKFLOW}: no job {name}"]
+    return {(BUILD_WORKFLOW, name)}, job.get("steps") or [], []
+
+
+def uses(step: dict, ref: str) -> bool:
+    return str(step.get("uses", "")).startswith(ref)
+
+
+def guards(step: dict, directory: str) -> bool:
+    """Whether STEP fails on anything in DIRECTORY that is not a runner-owned regular file or
+    directory."""
+    text = script(step)
+    return any(m.group(1).rstrip("/") == directory for m in GUARD_TYPES.finditer(text))
 
 
 def check_build_image(workflows, expected=None):
-    examined, steps, problems = build_steps(workflows)
+    examined, steps, problems = job_steps(workflows)
     if steps is None:
         return examined, problems
     builds = [s for s in steps if re.search(r"\bpodman\s+build\b", script(s))]
     if not builds:
         problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs podman build")
     for step in builds:
-        # Each command line, its backslash continuations joined.
-        for line in script(step).replace("\\\n", " ").splitlines():
+        for line in script(step).splitlines():
             if re.search(r"\bpodman\s+build\b", line) and not PINNED_BASE.search(line):
                 problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: podman build without "
                                 f'--from "$(cat image.ref)": {" ".join(line.split())}')
     return examined, problems
 
 
+def podman_runs(steps):
+    return [(i, s) for i, s in enumerate(steps) if re.search(r"\bpodman\s+run\b", script(s))]
+
+
 def check_build_container_env(workflows, expected=None):
-    examined, steps, problems = build_steps(workflows)
+    examined, steps, problems = job_steps(workflows)
     if steps is None:
         return examined, problems
-    runs = [s for s in steps if re.search(r"\bpodman\s+run\b", script(s))]
+    runs = podman_runs(steps)
     if not runs:
         problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs podman run")
-    for step in runs:
+    for _, step in runs:
         text = script(step)
         for m in ENV_HOST.finditer(text):
             problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: podman run with {m.group(0)}")
@@ -352,33 +421,128 @@ def check_build_container_env(workflows, expected=None):
     return examined, problems
 
 
-def check_build_attestation(workflows, expected=None):
-    examined, steps, problems = build_steps(workflows)
+def mounts(line: str):
+    """podman run's mounts on LINE as (source, options), and the options it cannot read."""
+    words = shlex.split(line)
+    found, unread = [], []
+    i = words.index("run") + 1 if "run" in words else len(words)
+    while i < len(words):
+        word = words[i]
+        spec = None
+        if word in ("-v", "--volume") and i + 1 < len(words):
+            spec, i = words[i + 1], i + 1
+        elif word.startswith("--volume="):
+            spec = word.split("=", 1)[1]
+        elif word.startswith("-v") and len(word) > 2 and not word.startswith("--"):
+            spec = word[2:]
+        elif word.split("=", 1)[0] in ("--mount", "--volumes-from", "--rootfs"):
+            unread.append(word)
+        if spec is not None:
+            parts = spec.split(":")
+            options = set(parts[2].split(",")) if len(parts) > 2 else set()
+            found.append((parts[0].rstrip("/"), options))
+        i += 1
+    return found, unread
+
+
+def check_build_mounts(workflows, expected=None):
+    examined, steps, problems = job_steps(workflows)
     if steps is None:
         return examined, problems
-    attest = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith(ATTEST)]
-    built = [i for i, s in enumerate(steps) if "build-set.sh" in script(s)]
-    if len(attest) != 1:
-        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: {len(attest)} steps use {ATTEST}, not 1")
-    if not built:
-        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: no step runs build-set.sh")
-    if attest and built and attest[0] < built[-1]:
-        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: the attestation comes before "
-                        "build-set.sh")
-    for i in attest:
-        subject = (steps[i].get("with") or {}).get("subject-path")
-        if subject != SUBJECT_PATH:
-            problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: subject-path {subject!r}, "
-                            f"not {SUBJECT_PATH!r}")
+    where = f"{BUILD_WORKFLOW}: {BUILD_JOB}"
+    for _, step in podman_runs(steps):
+        for line in script(step).splitlines():
+            if not re.search(r"\bpodman\s+run\b", line):
+                continue
+            found, unread = mounts(line)
+            problems += [f"{where}: podman run with {word}" for word in unread]
+            workspace = [o for src, o in found if src in WORKSPACE]
+            out = [o for src, o in found if src in {f"{w}/{OUT}" for w in WORKSPACE}]
+            others = [src for src, _ in found if src not in WORKSPACE
+                      and src not in {f"{w}/{OUT}" for w in WORKSPACE}]
+            if not workspace or any("ro" not in o for o in workspace):
+                problems.append(f"{where}: the workspace is not mounted, or not read-only")
+            if not out:
+                problems.append(f"{where}: {OUT}/ is not mounted")
+            problems += [f"{where}: mounts {src}, which is neither the workspace nor {OUT}/"
+                         for src in others]
+    return examined, problems
+
+
+def check_out_guard(workflows, expected=None):
+    examined, steps, problems = job_steps(workflows)
+    if steps is None:
+        return examined, problems
+    where = f"{BUILD_WORKFLOW}: {BUILD_JOB}"
+    runs = [i for i, _ in podman_runs(steps)]
+    after = [i for i, s in enumerate(steps) if guards(s, OUT) and runs and i > runs[-1]]
+    if not after:
+        problems.append(f"{where}: no step after podman run fails on what {OUT}/ may not hold")
+    else:
+        if not any(GUARD_OWNER.search(script(steps[i])) for i in after):
+            problems.append(f"{where}: the guard does not refuse entries other users own")
+        for i, step in enumerate(steps):
+            if (uses(step, UPLOAD) or uses(step, ATTEST)) and i < after[0]:
+                problems.append(f"{where}: step {i + 1} ({step.get('uses')}) comes before "
+                                "the guard")
+    # The attest job checks what it downloaded again before it attests.
+    attest_examined, attest_steps, missing = job_steps(workflows, ATTEST_JOB)
+    examined |= attest_examined
+    problems += missing
+    for i, step in enumerate(attest_steps or []):
+        if uses(step, ATTEST):
+            downloads = [s for s in attest_steps[:i] if uses(s, DOWNLOAD)]
+            path = str((downloads[-1].get("with") or {}).get("path", "")) if downloads else ""
+            ok = [s for s in attest_steps[:i] if guards(s, path.rstrip("/"))]
+            if not path or not ok:
+                problems.append(f"{BUILD_WORKFLOW}: {ATTEST_JOB}: no guard on the download "
+                                f"{path!r} before the attestation")
+    return examined, problems
+
+
+def check_build_attestation(workflows, expected=None):
+    examined, steps, problems = job_steps(workflows, ATTEST_JOB)
+    where = f"{BUILD_WORKFLOW}: {ATTEST_JOB}"
+    everywhere = [(wf.name, job_id) for wf, job_id, job in jobs(workflows)
+                  for step in job.get("steps") or [] if uses(step, ATTEST)]
+    if everywhere != [(BUILD_WORKFLOW, ATTEST_JOB)]:
+        problems.append(f"{BUILD_WORKFLOW}: steps using {ATTEST}: {everywhere}, "
+                        f"not one in {ATTEST_JOB}")
+    if steps is None:
+        return examined, problems
+    build = find_job(workflows, BUILD_JOB) or {}
+    output = str((build.get("outputs") or {}).get("set", ""))
+    m = re.fullmatch(r"\$\{\{\s*steps\.([\w-]+)\.outputs\.[\w-]+\s*\}\}", output)
+    setter = [s for s in build.get("steps") or [] if m and s.get("id") == m.group(1)]
+    if not setter or not DIGITS_CHECK.search(script(setter[0])):
+        problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: outputs.set {output!r} is not set by a "
+                        "step that checks it is digits")
+    for i, step in enumerate(steps):
+        if not uses(step, ATTEST):
+            continue
+        downloads = [s.get("with") or {} for s in steps[:i] if uses(s, DOWNLOAD)]
+        sets = [w for w in downloads
+                if re.fullmatch(r"set-\$\{\{\s*needs\.build\.outputs\.set\s*\}\}",
+                                str(w.get("name", "")))]
+        if not sets:
+            problems.append(f"{where}: no download of set-${{{{ needs.build.outputs.set }}}} "
+                            "before the attestation")
+            continue
+        for key in ("run-id", "github-token", "repository"):
+            if key in sets[-1]:
+                problems.append(f"{where}: the download names {key}: not only this run's")
+        subject = (step.get("with") or {}).get("subject-path")
+        want = f"{str(sets[-1].get('path', '')).rstrip('/')}/*.pkg.tar.zst"
+        if subject != want:
+            problems.append(f"{where}: subject-path {subject!r}, not {want!r}")
     return examined, problems
 
 
 def check_set_artifact(workflows, expected=None):
-    examined, steps, problems = build_steps(workflows)
+    examined, steps, problems = job_steps(workflows)
     if steps is None:
         return examined, problems
-    uploads = [s.get("with") or {} for s in steps
-               if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    uploads = [s.get("with") or {} for s in steps if uses(s, UPLOAD)]
     sets = [w for w in uploads if str(w.get("name", "")).startswith("set-")]
     if len(sets) != 1:
         problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: {len(sets)} set-<R> uploads, not 1")
@@ -386,6 +550,22 @@ def check_set_artifact(workflows, expected=None):
         if str(w.get("retention-days")) != str(SET_RETENTION_DAYS):
             problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: set-<R> is kept "
                             f"{w.get('retention-days')!r} days, not {SET_RETENTION_DAYS}")
+    return examined, problems
+
+
+def check_checkout_credentials(workflows, expected=None):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if wf.name != BUILD_WORKFLOW:
+            continue
+        examined.add((wf.name, job_id))
+        for step in job.get("steps") or []:
+            if uses(step, "actions/checkout@"):
+                keep = (step.get("with") or {}).get("persist-credentials", True)
+                if keep not in (False, "false"):
+                    problems.append(f"{wf.name}: {job_id}: a checkout keeps its credentials")
+    if not examined:
+        problems.append(f"{BUILD_WORKFLOW} is missing")
     return examined, problems
 
 
@@ -425,6 +605,11 @@ class WorkflowTest(unittest.TestCase):
     def test_source_building_jobs_have_no_secret_or_environment(self):
         self.run_check(check_source_building)
 
+    def test_attesting_jobs_build_nothing(self):
+        # The attest job holds id-token: write, so it checks out nothing and runs no recipe,
+        # build or podman: the code that ran podman build is not in the job with the token (R21).
+        self.run_check(check_attesting)
+
     def test_signing_jobs_do_not_check_out_or_run_recipes(self):
         self.run_check(check_signing_jobs)
 
@@ -440,12 +625,22 @@ class WorkflowTest(unittest.TestCase):
         self.run_check(check_build_image)
 
     def test_build_container_gets_no_runner_tokens(self):
-        # The job holds id-token: write for its attestation; the sources' build code runs in a
-        # container that gets the arguments only (README: what an attestation proves).
+        # The sources' build code runs in a container that gets the arguments only.
         self.run_check(check_build_container_env)
+
+    def test_build_container_mounts_only_out_writable(self):
+        self.run_check(check_build_mounts)
+
+    def test_build_guards_out_before_upload_and_attestation(self):
+        # Root in the container could leave a symlink in out/, which upload-artifact follows
+        # (followSymbolicLinks: true at the pinned commit) into a public artifact.
+        self.run_check(check_out_guard)
 
     def test_build_attests_every_package(self):
         self.run_check(check_build_attestation)
+
+    def test_checkouts_keep_no_credentials(self):
+        self.run_check(check_checkout_credentials)
 
     def test_set_artifact_kept_for_promotion(self):
         self.run_check(check_set_artifact)
@@ -539,12 +734,25 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@{SHA} # v7.0.1
       - run: bin/build-set.sh
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@{SHA} # v8.0.2
+        with:
+          name: set-${{{{ needs.build.outputs.set }}}}
+          path: set
+      - run: test -z "$(find set -mindepth 1 ! -type f ! -type d)"
       - uses: actions/attest-build-provenance@{SHA} # v4.2.2
+        with:
+          subject-path: set/*.pkg.tar.zst
   publish-repo:
     needs: [build]
     runs-on: ubuntu-24.04
@@ -565,13 +773,14 @@ jobs:
           GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
         run: bin/sign-set.sh --key-env KEY
 """
-EXPECTED = {"build.yml": ("build", "publish-repo")}
+EXPECTED = {"build.yml": ("build", "attest", "publish-repo")}
 CHECKS = {
     "expected": check_expected_jobs,
     "pinned": check_pinned,
     "top-level": check_top_level_permissions,
     "secret": check_signing_secret,
     "source-building": check_source_building,
+    "attesting": check_attesting,
     "signing": check_signing_jobs,
     "concurrency": check_publishing_concurrency,
     "environment": check_publishing_environment,
@@ -588,8 +797,29 @@ BREAKS = [
      {"source-building"}),
     ("an environment on the build job", "  build:\n    runs-on: ubuntu-24.04\n",
      "  build:\n    runs-on: ubuntu-24.04\n    environment: other\n", {"source-building"}),
-    ("wider build permissions", "      id-token: write\n",
-     "      id-token: write\n      packages: write\n", {"source-building"}),
+    ("the build job holding id-token: write",
+     "      contents: read\n    steps:\n      - uses: actions/checkout",
+     "      contents: read\n      id-token: write\n    steps:\n      - uses: actions/checkout",
+     {"source-building"}),
+    ("wider attest permissions", "      attestations: write\n",
+     "      attestations: write\n      packages: write\n", {"attesting"}),
+    ("the attest job checking out", "    steps:\n      - uses: actions/download-artifact@",
+     f"    steps:\n      - uses: actions/checkout@{SHA} # v7.0.1\n"
+     "      - uses: actions/download-artifact@", {"attesting"}),
+    ("the attest job running podman", "      - run: test -z",
+     "      - run: podman build -t x .\n      - run: test -z", {"attesting"}),
+    ("the attest job running a script", "      - run: test -z",
+     "      - run: ./bin/anything\n      - run: test -z", {"attesting"}),
+    ("another action in the attest job", "      - run: test -z",
+     f"      - uses: someone/helper@{SHA} # v1.0.0\n      - run: test -z", {"attesting"}),
+    ("a secret in the attest job", "      - run: test -z",
+     "      - env:\n          T: ${{ secrets.GITHUB_TOKEN }}\n        run: test -z",
+     {"attesting"}),
+    ("an environment on the attest job", "    needs: build\n",
+     "    needs: build\n    environment: other\n", {"attesting"}),
+    ("the attest job not after the build", "    needs: build\n", "", {"attesting"}),
+    ("the attest job renamed", "  attest:\n", "  verify:\n",
+     {"expected", "pinned", "attesting"}),
     ("a recipe in the signing job", "run: bin/sign-set.sh", "run: makepkg; bin/sign-set.sh",
      {"signing"}),
     ("another repository checked out for signing",
@@ -693,7 +923,33 @@ class CheckSelfTest(unittest.TestCase):
         self.assertEqual({k: v for k, v in found.items() if v}, {})
 
 
-# A build job that passes the build checks, and changes that each break one rule.
+# A build.yml that passes the build checks, and changes that each break one rule.
+GUARD_STEP = """\
+      - run: |
+          test -z "$(find out -mindepth 1 ! -type f ! -type d)"
+          test -z "$(find out -mindepth 1 ! -user "$(id -u)")"
+"""
+SET_UPLOAD = f"""\
+      - uses: actions/upload-artifact@{SHA} # v7.0.2
+        with:
+          name: set-157
+          path: out/*.pkg.tar.zst
+          retention-days: 90
+"""
+RUN_STEP = """\
+      - env:
+          KIND: ${{ inputs.kind }}
+        run: |
+          # Nothing of the runner's environment, such as GITHUB_TOKEN, crosses.
+          podman run --rm -v "$PWD:/repo:ro" -v "$PWD/out:/out" img \\
+            bash /repo/bin/build-set.sh --kind "$KIND" --out /out
+"""
+ATTEST_GUARD = '      - run: test -z "$(find set -mindepth 1 ! -type f ! -type d)"\n'
+ATTEST_STEP = f"""\
+      - uses: {ATTEST} # v4.2.2
+        with:
+          subject-path: set/*.pkg.tar.zst
+"""
 GOOD_BUILD = f"""\
 name: build
 run-name: >-
@@ -707,40 +963,56 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+    outputs:
+      set: ${{{{ steps.set.outputs.r }}}}
     steps:
+      - id: set
+        run: |
+          r=$((GITHUB_RUN_NUMBER + 100))
+          [[ $r =~ ^[0-9]+$ ]]
+          echo "r=$r" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@{SHA} # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@{SHA} # v7.0.1
+        with:
+          repository: archledger/kwin
+          path: kwin
+          persist-credentials: false
       - run: |
           podman build --from "$(cat image.ref)" -t img \\
             -f kwin/.github/ci/Containerfile.arch kwin/.github/ci
-      - env:
-          KIND: ${{{{ inputs.kind }}}}
-        run: |
-          # Nothing of the runner's environment, such as GITHUB_TOKEN, crosses.
-          podman run --rm -v "$PWD:/repo:ro" -v "$PWD/out:/out" img \\
-            bash /repo/bin/build-set.sh --kind "$KIND" --out /out
-      - uses: {ATTEST} # v4.2.2
-        with:
-          subject-path: out/*.pkg.tar.zst
-      - uses: actions/upload-artifact@{SHA} # v7.0.2
-        with:
-          name: set-157
-          path: out/*.pkg.tar.zst
-          retention-days: 90
-      - uses: actions/upload-artifact@{SHA} # v7.0.2
+{RUN_STEP}{GUARD_STEP}{SET_UPLOAD}      - uses: actions/upload-artifact@{SHA} # v7.0.2
         with:
           name: debug-157
           path: out/debug/
           retention-days: 14
-"""
+  attest:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@{SHA} # v8.0.2
+        with:
+          name: set-${{{{ needs.build.outputs.set }}}}
+          path: set
+{ATTEST_GUARD}{ATTEST_STEP}"""
 BUILD_CHECKS = {
     "image": check_build_image,
     "env": check_build_container_env,
+    "mounts": check_build_mounts,
+    "guard": check_out_guard,
     "attestation": check_build_attestation,
     "artifact": check_set_artifact,
+    "credentials": check_checkout_credentials,
     "run-name": check_run_name,
 }
 RUN_LINE = '  podman run --rm -v "$PWD:/repo:ro"'
+OUT_MOUNT = '-v "$PWD/out:/out" img'
+OWNER_LINE = '          test -z "$(find out -mindepth 1 ! -user "$(id -u)")"\n'
 # (what changes, text replaced, replacement, the build checks that must now fail)
 BUILD_BREAKS = [
     ("an unpinned base", '--from "$(cat image.ref)" ', "", {"image"}),
@@ -755,29 +1027,60 @@ BUILD_BREAKS = [
      "  podman run -e ACTIONS_ID_TOKEN_REQUEST_TOKEN --rm -v \"$PWD:/repo:ro\"", {"env"}),
     ("--env=GITHUB_TOKEN=…", RUN_LINE,
      "  podman run --env=GITHUB_TOKEN=\"$T\" --rm -v \"$PWD:/repo:ro\"", {"env"}),
-    ("--env ACTIONS_RUNTIME_TOKEN on a continuation line", '-v "$PWD/out:/out" img',
+    ("--env ACTIONS_RUNTIME_TOKEN on a continuation line", OUT_MOUNT,
      '-v "$PWD/out:/out" \\\n            --env \'ACTIONS_RUNTIME_TOKEN\' img', {"env"}),
     ("a wildcard", RUN_LINE, "  podman run -e 'ACT*' --rm -v \"$PWD:/repo:ro\"", {"env"}),
     ("a computed name", RUN_LINE, "  podman run -e \"$NAME\" --rm -v \"$PWD:/repo:ro\"", {"env"}),
-    ("no podman run", "podman run --rm", "docker run --rm", {"env"}),
-    ("no attestation", f"      - uses: {ATTEST} # v4.2.2\n        with:\n"
-     "          subject-path: out/*.pkg.tar.zst\n", "", {"attestation"}),
-    ("a second attestation", "          retention-days: 14\n",
-     f"          retention-days: 14\n      - uses: {ATTEST} # v4.2.2\n        with:\n"
-     "          subject-path: out/*.pkg.tar.zst\n", {"attestation"}),
-    ("the debug packages attested", "subject-path: out/*.pkg.tar.zst",
-     "subject-path: out/**/*.pkg.tar.zst", {"attestation"}),
-    ("the attestation before the build", "      - env:\n          KIND",
-     f"      - uses: {ATTEST} # v4.2.2\n        with:\n          subject-path: x\n"
-     "      - env:\n          KIND", {"attestation"}),
+    ("no podman run", "podman run --rm", "docker run --rm", {"env", "guard"}),
+    # Mounts: the workspace read-only, out/ writable, nothing else.
+    ("the workspace writable", '"$PWD:/repo:ro"', '"$PWD:/repo:rw"', {"mounts"}),
+    ("the workspace without options", '"$PWD:/repo:ro"', '"$PWD:/repo"', {"mounts"}),
+    ("another host directory, read-only", OUT_MOUNT,
+     '-v "$PWD/out:/out" -v "$HOME:/home:ro" img', {"mounts"}),
+    ("the runner's temporary directory", OUT_MOUNT,
+     '-v "$PWD/out:/out" --volume="$RUNNER_TEMP:/tmp" img', {"mounts"}),
+    ("a --mount", OUT_MOUNT, '-v "$PWD/out:/out" --mount type=bind,src=/,dst=/host img',
+     {"mounts"}),
+    ("no out/ mount", OUT_MOUNT, "img", {"mounts"}),
+    # The guard on out/ (Critical 1) and on the download.
+    ("no guard", GUARD_STEP, "", {"guard"}),
+    ("the guard after an upload", GUARD_STEP + SET_UPLOAD, SET_UPLOAD + GUARD_STEP, {"guard"}),
+    ("the guard before podman run", RUN_STEP + GUARD_STEP, GUARD_STEP + RUN_STEP, {"guard"}),
+    ("the guard without its owner test", OWNER_LINE, "", {"guard"}),
+    ("the guard on another directory", '"$(find out -mindepth 1 ! -type f ! -type d)"',
+     '"$(find out/debug -mindepth 1 ! -type f ! -type d)"', {"guard"}),
+    ("no guard on the download", ATTEST_GUARD, "", {"guard"}),
+    ("the download's guard after the attestation", ATTEST_GUARD + ATTEST_STEP,
+     ATTEST_STEP + ATTEST_GUARD, {"guard"}),
+    # The attestation, in the attest job, of the set it downloaded from this run.
+    ("no attestation", ATTEST_STEP, "", {"attestation"}),
+    ("a second attestation, in the build job", "          retention-days: 14\n",
+     "          retention-days: 14\n" + ATTEST_STEP, {"attestation"}),
+    ("the debug packages attested", "subject-path: set/*.pkg.tar.zst",
+     "subject-path: set/**/*.pkg.tar.zst", {"attestation"}),
+    ("the attestation not of the download", "subject-path: set/*.pkg.tar.zst",
+     "subject-path: out/*.pkg.tar.zst", {"attestation"}),
+    ("a download from another run", "          path: set\n",
+     "          path: set\n          run-id: 1\n", {"attestation"}),
+    ("the set number unchecked", "          [[ $r =~ ^[0-9]+$ ]]\n", "", {"attestation"}),
+    ("the set's artifact name not the build's output", "set-${{ needs.build.outputs.set }}",
+     "set-157", {"attestation"}),
+    # The artifact, the checkouts and the run's name.
     ("the set kept 30 days", "retention-days: 90", "retention-days: 30", {"artifact"}),
     ("no set artifact", "name: set-157", "name: packages-157", {"artifact"}),
+    ("a checkout keeping its credentials",
+     f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n"
+     "          persist-credentials: false\n", f"      - uses: actions/checkout@{SHA} # v7.0.1\n",
+     {"credentials"}),
+    ("persist-credentials: true", "          path: kwin\n          persist-credentials: false\n",
+     "          path: kwin\n          persist-credentials: true\n", {"credentials"}),
     ("recipes without its default", "inputs.recipes_commit || 'default'",
      "inputs.recipes_commit", {"run-name"}),
     ("expect without its default", "inputs.expect || '-'", "inputs.expect", {"run-name"}),
     ("no signing in the run's name", " ${{ inputs.signing }}", "", {"run-name"}),
     ("the build job renamed", "  build:\n", "  compile:\n",
-     {"image", "env", "attestation", "artifact"}),
+     {"image", "env", "mounts", "guard", "attestation", "artifact"}),
+    ("the attest job renamed", "  attest:\n", "  verify:\n", {"guard", "attestation"}),
 ]
 
 
@@ -800,7 +1103,7 @@ class BuildCheckSelfTest(unittest.TestCase):
         workflows = [parse(BUILD_WORKFLOW, GOOD_BUILD)]
         for name, check in CHECKS.items():
             with self.subTest(name):
-                self.assertEqual(check(workflows, {BUILD_WORKFLOW: (BUILD_JOB,)})[1], [])
+                self.assertEqual(check(workflows, EXPECTED_JOBS)[1], [])
 
 
 if __name__ == "__main__":

@@ -103,8 +103,10 @@ must have; a mirror behind them fails the build, and the next watch asks again.
 `bin/build-set.sh` builds the nine packages as the unprivileged user `builder`. The recipes come
 from the recipes commit, and Plasma Fusion's PKGBUILD and login check from the Plasma Fusion
 commit. `bin/repos.sh` enables the target's Arch repositories in the Arch wiki's order. The job
-holds no secret, and the container gets the script's arguments and nothing of the runner's
-environment.
+holds no secret and only `contents: read`. The container gets the script's arguments and nothing
+of the runner's environment, and sees the checkout read-only; only `out/` is writable. Before
+anything is uploaded, the job fails if `out/` holds anything but regular files and directories
+that the runner owns: upload-artifact follows symlinks.
 
 Before it writes the manifest `set.json`, the build checks the set. Each check that fails has its
 own exit code in the log:
@@ -121,6 +123,11 @@ own exit code in the log:
 
 Then `arch-full-pins.sh` checks how pacman treats the set's pins. The cases it skipped are listed
 in the job summary. The artifacts are `set-<R>` (the nine packages and `set.json`) and `debug-<R>`.
+
+A second job, `attest`, records one build-provenance attestation naming every package. It is
+the only job with `id-token: write`, and it checks nothing out and builds nothing: it downloads
+`set-<R>` from its own run, checks it again, and attests it. The fork's `Containerfile.arch` is
+built in the `build` job, so it never runs where the token is.
 
 ## When something fails
 

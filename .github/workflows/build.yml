@@ -4,13 +4,17 @@
 # Builds one full-profile set (kwin-fusion, the seven Plasma Fusion packages and the
 # plasma-fusion-full metapackage) in fork CI's Arch image, and hands it on as an artifact.
 #
-# - build: no secret and no environment. The image is archledger/kwin's Containerfile.arch at the
-#   requested kwin commit, built on image.ref's digest-pinned base. bin/build-set.sh runs in it
-#   with its arguments only: the container gets nothing of the runner's environment, so the
-#   sources' build code never reaches the job's tokens. The job holds id-token and attestations
-#   write (GitHub grants them per job) for its attestation step alone, which runs on the runner
-#   afterwards. Artifacts: set-<R>, the packages and set.json, kept 90 days, the most a public
+# - build: contents: read only, no secret and no environment. The image is archledger/kwin's
+#   Containerfile.arch at the requested kwin commit, built on image.ref's digest-pinned base.
+#   bin/build-set.sh runs in it with its arguments only: the container gets nothing of the
+#   runner's environment. What it leaves in out/ is checked on the runner before anything is
+#   uploaded: only regular files and directories, all the runner's, since upload-artifact follows
+#   symlinks. Artifacts: set-<R>, the packages and set.json, kept 90 days, the most a public
 #   repository allows, since a promotion publishes it; debug-<R>, the debug packages, 14 days.
+# - attest: the only job with id-token and attestations write (GitHub grants permissions per
+#   job). It checks out nothing and builds nothing: it downloads set-<R> from this run, checks it
+#   again, and records one build-provenance attestation naming every package. The podman build of
+#   the fork's Containerfile runs in the build job, away from the token (pre-flight ruling R21).
 #
 # R, the set number and every package's pkgrel, is the run number + 100 (PKGREL_BASE). The run's
 # name carries the request, which the watch reads to find a build already asked for:
@@ -80,16 +84,21 @@ jobs:
     timeout-minutes: 240
     permissions:
       contents: read
-      id-token: write # the attestation's signing certificate (Sigstore, through GitHub's OIDC)
-      attestations: write # storing the attestation in this repository
     env:
       PKGREL_BASE: 100
+    outputs:
+      set: ${{ steps.set.outputs.r }}
     steps:
       - name: The set number
         id: set
         run: |
           set -euo pipefail
           r=$((GITHUB_RUN_NUMBER + PKGREL_BASE))
+          # The attest job downloads set-<R> by this number: digits only.
+          if ! [[ $r =~ ^[0-9]+$ ]]; then
+            echo "set number '$r' is not a whole number" >&2
+            exit 1
+          fi
           echo "r=$r" >>"$GITHUB_OUTPUT"
           echo "Set $r: every package at pkgrel $r." >>"$GITHUB_STEP_SUMMARY"
 
@@ -172,10 +181,23 @@ jobs:
           podman run --rm -v "$PWD:/repo:ro,z" -v "$PWD/out:/out:rw,z" plasma-fusion-full-build \
             bash /repo/bin/build-set.sh "${args[@]}"
 
-      - name: One build-provenance attestation naming every package of the set
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: out/*.pkg.tar.zst
+      - name: Only the runner's regular files and directories in out/ (before any upload)
+        run: |
+          set -euo pipefail
+          # Root in the container could leave a symlink there (upload-artifact follows it, so a
+          # link to a runner file would publish that file), a FIFO, or an entry another user owns
+          # (rootless podman maps the container's other users to subordinate ids).
+          if [ ! -d out ] || [ -L out ]; then
+            echo "out is not a directory" >&2
+            exit 1
+          fi
+          bad=$(find out -mindepth 1 ! -type f ! -type d)
+          others=$(find out -mindepth 1 ! -user "$(id -u)")
+          if [ -n "$bad" ] || [ -n "$others" ]; then
+            echo "out/ holds what a set may not hold:" >&2
+            printf '%s\n' "$bad" "$others" | sed '/^$/d' >&2
+            exit 1
+          fi
 
       - name: The set, for the publish jobs and a later promotion
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -199,15 +221,68 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -euo pipefail
+          # This runs even when the guard above failed, so it reads only runner-owned regular
+          # files, and prints only plain package file names and SKIP lines without markdown.
+          name_re='^[A-Za-z0-9@._+-]+\.pkg\.tar\.zst$'
           {
             for f in out/*.pkg.tar.zst; do
-              if [ -f "$f" ]; then echo "- ${f#out/}"; fi
+              if [ -f "$f" ] && [ ! -L "$f" ] && [[ ${f#out/} =~ $name_re ]]; then
+                echo "- ${f#out/}"
+              fi
             done
-            if [ -f out/pins-check.log ]; then
+            log=out/pins-check.log
+            if [ -f "$log" ] && [ ! -L "$log" ] && [ -O "$log" ]; then
               echo
               echo "pacman's check of the pins (arch-full-pins.sh), cases skipped:"
               echo '```'
-              grep 'SKIP ' out/pins-check.log || echo none
+              { grep -E '^  SKIP [a-z0-9_]+: ' "$log" || echo none; } |
+                tr -cd '[:alnum:][:space:]_.,:;()=/+-'
               echo '```'
             fi
           } >>"$GITHUB_STEP_SUMMARY"
+
+  attest:
+    name: "attest"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # the attestation's signing certificate (Sigstore, through GitHub's OIDC)
+      attestations: write # storing the attestation in this repository
+    steps:
+      - name: The set number from the build job is digits only
+        env:
+          SET: ${{ needs.build.outputs.set }}
+        run: |
+          set -euo pipefail
+          if ! [[ $SET =~ ^[0-9]+$ ]]; then
+            echo "set number '$SET' is not a whole number" >&2
+            exit 1
+          fi
+
+      - name: The set, from this run's build job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: set-${{ needs.build.outputs.set }}
+          path: set
+
+      - name: Only the runner's regular files and directories in set/
+        run: |
+          set -euo pipefail
+          if [ ! -d set ] || [ -L set ]; then
+            echo "set is not a directory" >&2
+            exit 1
+          fi
+          bad=$(find set -mindepth 1 ! -type f ! -type d)
+          others=$(find set -mindepth 1 ! -user "$(id -u)")
+          if [ -n "$bad" ] || [ -n "$others" ]; then
+            echo "the downloaded set holds what a set may not hold:" >&2
+            printf '%s\n' "$bad" "$others" | sed '/^$/d' >&2
+            exit 1
+          fi
+
+      - name: One build-provenance attestation naming every package of the set
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: set/*.pkg.tar.zst

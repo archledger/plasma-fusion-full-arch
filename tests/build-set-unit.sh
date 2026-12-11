@@ -64,20 +64,42 @@ esac
 EOF
   fake makepkg <<'EOF'
 #!/bin/bash
-# makepkg in a directory holding a PKGBUILD: logs who runs it. --printsrcinfo prints the recipe's
-# .SRCINFO; --nobuild checks the source out (a knob fails its ?signed check or moves its HEAD);
-# --noextract and --nodeps build the recipe's packages from $FAKE/pkgs/<recipe>/.
+# makepkg in a directory holding a PKGBUILD: logs who runs it and its whole argv, and refuses
+# loudly any option that skips a source check. --printsrcinfo prints the recipe's .SRCINFO with
+# the source and validpgpkeys the stamp wrote; --nobuild checks the source out (knobs fail its
+# ?signed check, fail it otherwise, or move its HEAD); --noextract and --nodeps build the recipe's
+# packages from $FAKE/pkgs/<recipe>/.
 set -euo pipefail
 echo "makepkg user=${FAKE_USER:-root} $*" >>"$FAKE/log/calls"
+for a; do
+  case $a in
+    --skippgpcheck | --skipinteg | --skipchecksums)
+      echo "makepkg REFUSED $a" >>"$FAKE/log/calls"
+      echo "fake makepkg: $a skips a source check; build-set.sh must never pass it" >&2
+      exit 99 ;;
+  esac
+done
 id=$(sed -n 's/^# fake-recipe: //p' PKGBUILD)
+source=$(sed -n 's/^# fake-source: //p' PKGBUILD)
 case " $* " in
-  *" --printsrcinfo "*) cat "$FAKE/srcinfo/${id:-unstamped}" ;;
+  *" --printsrcinfo "*)
+    awk -v src="$source" -v key="$(sed -n 's/^# fake-validpgpkeys: //p' PKGBUILD)" '
+      $0 == "\t@SOURCE@" {
+        if (src != "") print "\tsource = " src
+        if (key != "") print "\tvalidpgpkeys = " key
+        next
+      }
+      { print }' "$FAKE/srcinfo/${id:-unstamped}" ;;
   *" --nobuild "*)
     if [ -e "$FAKE/knobs/unsigned-$id" ]; then
       echo "==> ERROR: One or more PGP signatures could not be verified!" >&2
       exit 1
     fi
-    src=$(sed -n 's/^\tsource = \([^:]*\)::.*/\1/p' "$FAKE/srcinfo/$id")
+    if [ -e "$FAKE/knobs/nobuild-fails-$id" ]; then
+      echo "==> ERROR: Failure while downloading $source" >&2
+      exit 1
+    fi
+    src=${source%%::*}
     mkdir -p "src/$src"
     head=$(sed -n 's/^# fake-commit: //p' PKGBUILD)
     if [ -f "$FAKE/knobs/head-$id" ]; then head=$(cat "$FAKE/knobs/head-$id"); fi
@@ -209,8 +231,10 @@ EOF
   cat >"$d/packaging/arch/full-repo/stamp.sh" <<'EOF'
 #!/bin/bash
 # stamp.sh pkgver-of-tag TAG, or kwin-fusion|plasma-fusion|full OPTIONS IN OUT: OUT is IN with the
-# pkgrel and two fake- lines naming the recipe and the commit, written with mode 0600 as the real
-# stamp writes it. Like the real one run as root, it runs makepkg only as builder.
+# pkgrel and fake- lines naming the recipe, the commit, and the source and validpgpkeys the real
+# stamp writes (#commit=SHA, or #tag=TAG?signed with the release key; knobs drop ?signed or the
+# key, or name another commit), written with mode 0600. Like the real one run as root, it runs
+# makepkg only as builder.
 set -euo pipefail
 echo "stamp.sh $*" >>"$FAKE/log/calls"
 cmd=$1
@@ -230,11 +254,31 @@ cp "$in" "$d/PKGBUILD"
 (cd "$d" && runuser -u builder -- makepkg --printsrcinfo >/dev/null)
 rm -rf "$d"
 if [ "$cmd" = full ]; then cp "${o[--gate]}" "$FAKE/log/full-gate"; fi
+source='' key=''
+case $cmd in
+  kwin-fusion) url=https://github.com/archledger/kwin.git tag=${o[--tag]} ;;
+  plasma-fusion) url=https://github.com/archledger/plasma-fusion.git
+    tag=v$(sed -n 's/^pkgver=//p' "$in") ;;
+esac
+if [ "$cmd" != full ]; then
+  commit=${o[--commit]}
+  other=$FAKE/knobs/stamp-other-commit-$cmd
+  if [ -e "$other" ]; then commit=$(cat "$other"); fi
+  if [ "${o[--from]}" = tag ]; then
+    source="$cmd::git+$url#tag=$tag?signed" key=F35053398E3C80FE20891B82C10B8492BD7F30C6
+    if [ -e "$FAKE/knobs/stamp-unsigned-$cmd" ]; then source=${source%\?signed}; fi
+    if [ -e "$FAKE/knobs/stamp-no-validpgpkeys-$cmd" ]; then key=''; fi
+  else
+    source="$cmd::git+$url#commit=$commit"
+  fi
+fi
 w=$(mktemp)
 { grep -v -e '^pkgrel=' -e '^# fake-' "$in" || true
   echo "pkgrel=${o[--pkgrel]}"
   echo "# fake-recipe: $cmd"
-  echo "# fake-commit: ${o[--commit]-}"; } >"$w"
+  echo "# fake-commit: ${o[--commit]-}"
+  echo "# fake-source: $source"
+  echo "# fake-validpgpkeys: $key"; } >"$w"
 cp "$w" "$out"
 rm -f "$w"
 EOF
@@ -326,11 +370,14 @@ packages() {
   elf plasma-fusion plasma-fusion-quicklook usr/bin/plasma-fusion-quicklook \
     libKF6KIOCore.so.6 libQt6Multimedia.so.6 libc.so.6
   record quicklook kf=6.32.0 qt=6.12.1
-  # copytext links a library of its own, which no installed package has: the set provides it.
+  # copytext links a library of its own, which no installed package has: the set provides it,
+  # as an ELF file and the soname's symlink to it.
   pkg plasma-fusion plasma-fusion-copytext x86_64 "$n" "$q" 'depend = tesseract'
   elf plasma-fusion plasma-fusion-copytext usr/lib/plasma-fusion/plasma-fusion-copytext \
     libtesseract.so.5 libpfcopytext.so.1 libQt6Gui.so.6 libc.so.6
-  elf plasma-fusion plasma-fusion-copytext usr/lib/plasma-fusion/libpfcopytext.so.1 libc.so.6
+  elf plasma-fusion plasma-fusion-copytext usr/lib/plasma-fusion/libpfcopytext.so.1.0.0 libc.so.6
+  ln -s libpfcopytext.so.1.0.0 \
+    "$F/pkgs/plasma-fusion/plasma-fusion-copytext/tree/usr/lib/plasma-fusion/libpfcopytext.so.1"
   record copytext kf=6.32.0 qt=6.12.1
   pkg plasma-fusion plasma-fusion-style x86_64 "$n" "$q"
   elf plasma-fusion plasma-fusion-style usr/lib/qt6/plugins/styles/plasmafusion6.so \
@@ -360,7 +407,7 @@ pkgbase = kwin-fusion
 	depends = libplasma>=6.8.0
 	depends = libplasma<6.8.80
 	depends = libinput.so
-	source = kwin-fusion::git+https://github.com/archledger/kwin.git#commit=$KC
+	@SOURCE@
 
 pkgname = kwin-fusion
 EOF
@@ -371,7 +418,7 @@ pkgbase = plasma-fusion
 	arch = x86_64
 	makedepends = kwin
 	makedepends = tesseract
-	source = plasma-fusion::git+https://github.com/archledger/plasma-fusion.git#commit=$PC
+	@SOURCE@
 
 pkgname = plasma-fusion
 	arch = any
@@ -803,6 +850,76 @@ check_enables_the_targets_repositories() {
   [ -n "$(calls '^pacman -Syu --noconfirm --needed git$')" ] || fail "$(calls '^pacman -Syu')"
 }
 
+# No makepkg call, the stamps' included, skips a source check: the fake makepkg refuses
+# --skippgpcheck, --skipinteg and --skipchecksums, and logs its whole argv.
+check_makepkg_never_skips_source_checks() {
+  local kind
+  for kind in candidate rebuild; do
+    again
+    A[--kind]=$kind A[--target]=extra
+    expect_exit 0 || return 0
+    [ "$(calls '^makepkg ' | wc -l)" -gt 0 ] || fail "$kind: makepkg never ran"
+    ! called '^makepkg .*(--skippgpcheck|--skipinteg|--skipchecksums)' ||
+      fail "$kind: $(calls '^makepkg .*--skip')"
+  done
+}
+
+# Before makepkg fetches anything, the stamped .SRCINFO must name the requested source: for a
+# rebuild the owner's tag with ?signed and the release key as validpgpkeys, for a candidate the
+# requested commit.
+check_stamped_source_is_the_requested_one() {
+  local id tag n
+  for id in kwin-fusion plasma-fusion; do
+    tag=v6.8.4-pf1
+    if [ "$id" = plasma-fusion ]; then tag=v$PFV; fi
+    again
+    A[--kind]=rebuild A[--target]=extra
+    touch "$F/knobs/stamp-unsigned-$id"
+    expect_exit 5 "$id: the stamped source" "#tag=$tag?signed" || return 0
+    # kwin-fusion is built before Plasma Fusion: only its sources may have been fetched.
+    n=$(calls '^makepkg .*--nobuild' | wc -l)
+    [ "$n" = "$([ "$id" = kwin-fusion ] && echo 0 || echo 1)" ] ||
+      fail "$id: makepkg fetched the sources of a stamp without ?signed ($n --nobuild calls)"
+  done
+  again
+  A[--kind]=rebuild A[--target]=extra
+  touch "$F/knobs/stamp-no-validpgpkeys-kwin-fusion"
+  expect_exit 5 "kwin-fusion: the stamped recipe's validpgpkeys" \
+    "not F35053398E3C80FE20891B82C10B8492BD7F30C6" || return 0
+  ! called '^makepkg .*--nobuild' || fail "makepkg fetched the sources without validpgpkeys"
+  again
+  defaults
+  echo "$OTHER" >"$F/knobs/stamp-other-commit-kwin-fusion"
+  expect_exit 5 "kwin-fusion: the stamped source" "#commit=$KC" || return 0
+  ! called '^makepkg .*--nobuild' || fail "makepkg fetched another commit's sources"
+}
+
+# A NEEDED library that the linker cache resolves to a file no package owns.
+check_needed_owned_by_no_package_exits_6() {
+  echo liborphan.so.1 >>"$F/needed/plasmafusion6.so"
+  printf '\tliborphan.so.1 (libc6,x86-64) => /usr/lib/liborphan.so.1\n' >>"$F/ldconfig-p"
+  expect_exit 6 "plasma-fusion-style" "liborphan.so.1" "/usr/lib/liborphan.so.1" \
+    "which no package owns"
+}
+
+# Only the set's own ELF files (or a symlink of the set to one) provide a NEEDED library the
+# linker cache lacks, not any file of the set with that name.
+check_unresolved_needed_needs_an_elf_of_the_set() {
+  local d=$F/pkgs/plasma-fusion/plasma-fusion-copytext/tree/usr/share/plasma-fusion
+  mkdir -p "$d"
+  printf 'not a library\n' >"$d/libghost.so.1"
+  echo libghost.so.1 >>"$F/needed/plasma-fusion-copytext"
+  expect_exit 6 "plasma-fusion-copytext" "libghost.so.1" || return 0
+}
+
+# makepkg --nobuild failing other than in its signature check is named as makepkg's failure.
+check_nobuild_failure_names_makepkg() {
+  touch "$F/knobs/nobuild-fails-kwin-fusion"
+  expect_exit 1 "kwin-fusion: makepkg --nobuild failed (exit 1;" || return 0
+  ! grep -q "?signed check failed" "$T/build.log" ||
+    fail "a download failure reported as a signature failure"
+}
+
 CHECKS=(
   check_rejects_rebuild_against_testing
   check_runs_makepkg_as_builder
@@ -832,6 +949,11 @@ CHECKS=(
   check_installs_missing_depends_but_not_the_sets_own
   check_built_against_moved_exits_3
   check_enables_the_targets_repositories
+  check_makepkg_never_skips_source_checks
+  check_stamped_source_is_the_requested_one
+  check_needed_owned_by_no_package_exits_6
+  check_unresolved_needed_needs_an_elf_of_the_set
+  check_nobuild_failure_names_makepkg
 )
 for c in "${CHECKS[@]}"; do
   CURRENT=$c before=${#FAILED[@]}

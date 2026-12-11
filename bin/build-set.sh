@@ -35,15 +35,18 @@
 #   3. Each TEXT version against the build root's upstream version [3]: the mirror is behind.
 #   4. pins.sh, with the login check of the Plasma Fusion commit (read as text, never run), reads
 #      the pins from the target's repositories.
-#   5. kwin-fusion stamped and built as builder: root installs the stamped .SRCINFO's depends and
-#      makedepends the build root lacks, makepkg --nobuild fetches the source (?signed check of a
-#      tag [5]), its HEAD must be --kwin-commit [5], then makepkg --noextract builds it.
+#   5. kwin-fusion stamped and built as builder. Its .SRCINFO must name the fork at --kwin-commit,
+#      or for a rebuild at TAG with ?signed and the release key as validpgpkeys [5]. Root
+#      installs the depends and makedepends the build root lacks; makepkg --nobuild fetches the
+#      source (?signed check of a tag [5]); its HEAD must be --kwin-commit [5]; then makepkg
+#      --noextract builds it. No makepkg call skips a source check.
 #   6. pacman -Rdd kwin and pacman -U kwin-fusion, in the container only.
 #   7. Plasma Fusion's PKGBUILD stamped and built the same way, HEAD against --pf-commit [5].
 #      Every pinned name installed in the build root must still be at its pinned version [3].
 #   8. The link check [6]: every NEEDED of every ELF file in the set resolves through the linker
-#      cache to a file some package owns (or a file of the set); a libQt6* must come from a Qt
-#      module the package pins; every owner outside the set goes to the manifest's linked.
+#      cache to a file some package owns, or else names an ELF file of the set (or the set's
+#      symlink to one); a libQt6* must come from a Qt module the package pins; every owner
+#      outside the set goes to the manifest's linked.
 #   9. The navigation part's record has kwin= kwin-fusion's upstream version [4].
 #  10. Every key of every part's built-against record has a records.tsv row [4]; the values go to
 #      the manifest's records.
@@ -59,6 +62,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 PACMAN_CONF=/etc/pacman.conf
 RELEASE_KEY_FILE=$ROOT/keys/release-signing-key.asc
 RELEASE_FPR=F35053398E3C80FE20891B82C10B8492BD7F30C6 # the owner's release key
+KWIN_GIT=https://github.com/archledger/kwin.git # the sources, as stamp.sh writes them
+PF_GIT=https://github.com/archledger/plasma-fusion.git
 BUILDER=builder
 SHA_RE='^[0-9a-f]{40}$'
 KWIN_TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?-pf[1-9][0-9]*$' # rules.sh's pf_pkgver_of_tag
@@ -122,6 +127,32 @@ try:
                     with open(path, "rb") as f:
                         if f.read(4) == b"\x7fELF":
                             print(os.path.relpath(path, args[0]))
+    elif cmd == "elf-names":  # DIR: names a NEEDED entry can find there: its ELF files', and
+        # its symlinks' that resolve, inside DIR (a package's root), to one of them
+        top = os.path.realpath(args[0])
+
+        def is_elf(path):
+            with open(path, "rb") as f:
+                return f.read(4) == b"\x7fELF"
+
+        def inside(path):
+            for _ in range(40):
+                if not os.path.islink(path):
+                    return path
+                target = os.readlink(path)
+                base = top if target.startswith("/") else os.path.dirname(path)
+                path = os.path.normpath(os.path.join(base, target.lstrip("/")))
+                if os.path.commonpath([top, path]) != top:
+                    return None
+            return None
+
+        names = set()
+        for here, dirs, files in os.walk(top):
+            for name in files:
+                path = inside(os.path.join(here, name))
+                if path and os.path.isfile(path) and not os.path.islink(path) and is_elf(path):
+                    names.add(name)
+        print("\n".join(sorted(names)))
     elif cmd == "sources":  # OUT KWIN TAG PF TAG RECIPES: write-manifest.py's --sources
         out, kwin, kwin_tag, pf, pf_tag, recipes = args
         write(out, {
@@ -306,30 +337,52 @@ install_depends() {
   fi
 }
 
-# build_recipe NAME RECIPE COMMIT TAG: RECIPE, stamped, built as builder from COMMIT (TAG for a
-# rebuild); its packages collected.
+# check_stamped_source NAME SRCINFO URL COMMIT TAG: before makepkg fetches anything, the stamped
+# recipe's one source must be URL at the requested COMMIT (a candidate), or at the owner's TAG with
+# ?signed and the release key alone as validpgpkeys (a rebuild): otherwise exit 5. stamp.sh writes
+# exactly that; this is the second check of it. It prints the source's directory name.
+check_stamped_source() {
+  local name=$1 srcinfo=$2 url=$3 commit=$4 tag=$5 want keys
+  local -a lines
+  mapfile -t lines < <(sed -n 's/^\tsource = //p' <<<"$srcinfo")
+  [ "${#lines[@]}" = 1 ] || die 5 "$name: the stamped recipe has ${#lines[@]} sources, not one"
+  want="git+$url#commit=$commit"
+  if [ "$FROM" = tag ]; then want="git+$url#tag=$tag?signed"; fi
+  [[ ${lines[0]} == *::* && ${lines[0]#*::} == "$want" ]] ||
+    die 5 "$name: the stamped source is '${lines[0]}', not NAME::$want"
+  if [ "$FROM" = tag ]; then
+    keys=$(sed -n 's/^\tvalidpgpkeys = //p' <<<"$srcinfo" | paste -sd ' ')
+    [ "$keys" = "$RELEASE_FPR" ] ||
+      die 5 "$name: the stamped recipe's validpgpkeys are '$keys', not $RELEASE_FPR alone"
+  fi
+  echo "${lines[0]%%::*}"
+}
+
+# build_recipe NAME RECIPE URL COMMIT TAG: RECIPE, stamped, built as builder from COMMIT of URL
+# (TAG for a rebuild); its packages collected.
 build_recipe() {
-  local name=$1 commit=$3 tag=$4 dir srcinfo head log
-  local -a src
+  local name=$1 url=$3 commit=$4 tag=$5 dir srcinfo src head log rc=0
   dir=$(builder_dir "$name" "$2")
   srcinfo=$(as_builder "$dir" makepkg --printsrcinfo) ||
     die 1 "$name: makepkg cannot read the stamped recipe"
+  src=$(check_stamped_source "$name" "$srcinfo" "$url" "$commit" "$tag") || exit $?
   install_depends "$srcinfo"
-  mapfile -t src < <(sed -n 's/^\tsource = \([^:]*\)::git+.*/\1/p' <<<"$srcinfo")
-  [ "${#src[@]}" = 1 ] || die 1 "$name: the stamped recipe has ${#src[@]} git sources, not one"
   # The sources, with the ?signed check of a tag; the C locale makes makepkg's message readable.
+  # --nobuild also runs the recipe's prepare(), before the HEAD check below: the recipes have
+  # none, and must not get one, or code of an unchecked checkout would run first.
   log=$W/$name-sources.log
-  if ! as_builder "$dir" env LC_ALL=C makepkg --nobuild --noconfirm --nocolor >"$log" 2>&1; then
+  as_builder "$dir" env LC_ALL=C makepkg --nobuild --noconfirm --nocolor >"$log" 2>&1 || rc=$?
+  if [ "$rc" != 0 ]; then
     cat -- "$log" >&2
     if grep -q 'One or more PGP signatures could not be verified' "$log"; then
       die 5 "$name: makepkg's ?signed check failed: ${tag:-the source} did not verify against" \
         "the release key $RELEASE_FPR"
     fi
-    die 1 "$name: makepkg could not fetch the sources"
+    die 1 "$name: makepkg --nobuild failed (exit $rc; its output is above)"
   fi
   cat -- "$log"
-  head=$(as_builder "$dir" git -C "$dir/src/${src[0]}" rev-parse HEAD) ||
-    die 1 "$name: no checkout in src/${src[0]}"
+  head=$(as_builder "$dir" git -C "$dir/src/$src" rev-parse HEAD) ||
+    die 1 "$name: no checkout in src/$src"
   if [ "$head" != "$commit" ]; then
     [ "$FROM" != tag ] || die 5 "tag $tag points at $head, not the tested commit $commit"
     die 5 "$name: the checkout is at $head, not the requested commit $commit"
@@ -429,7 +482,7 @@ build_kwin_fusion() {
   stamp kwin-fusion --pins "$W/pins.json" --tag "$KWIN_TAG" --commit "$KWIN_COMMIT" \
     --from "$FROM" --recipes "$RECIPES_COMMIT" --pkgrel "$R" \
     "$(recipe packaging/arch/kwin-fusion.PKGBUILD)" "$W/kwin-fusion.PKGBUILD"
-  build_recipe kwin-fusion "$W/kwin-fusion.PKGBUILD" "$KWIN_COMMIT" "$KWIN_TAG"
+  build_recipe kwin-fusion "$W/kwin-fusion.PKGBUILD" "$KWIN_GIT" "$KWIN_COMMIT" "$KWIN_TAG"
   step "6. kwin-fusion in place of kwin, in this container"
   pkg=("$W/pkgs/kwin-fusion-$KWIN_PKGVER-$R-"*.pkg.tar.zst)
   [ -f "${pkg[0]}" ] || die 1 "no kwin-fusion package"
@@ -444,7 +497,7 @@ build_plasma_fusion() {
   step "7. Plasma Fusion $PFV from $PF_COMMIT (--from $FROM)"
   stamp plasma-fusion --pins "$W/pins.json" --commit "$PF_COMMIT" --from "$FROM" \
     --recipes "$RECIPES_COMMIT" --pkgrel "$R" "$W/pf.PKGBUILD" "$W/plasma-fusion.PKGBUILD"
-  build_recipe plasma-fusion "$W/plasma-fusion.PKGBUILD" "$PF_COMMIT" "v$PFV"
+  build_recipe plasma-fusion "$W/plasma-fusion.PKGBUILD" "$PF_GIT" "$PF_COMMIT" "v$PFV"
   # A pinned name not installed by now is linked by no package of the set.
   pinned=$(py built-against "$W/pins.json") || die 1 "cannot read built_against from the pins"
   while read -r name want; do
@@ -459,15 +512,19 @@ build_plasma_fusion() {
 inspect_set() {
   local p name rel so path owner have needed kwin part line key value rows elves
   local -a qt navs
-  local -A soname_path=() soname_owner=() set_files=() owners=() row=() recorded=()
+  local -A soname_path=() soname_owner=() set_libs=() owners=() row=() recorded=()
   step "8. the link check"
   for p in "$W"/pkgs/*.pkg.tar.zst; do
     name=$(bsdtar -xOf "$p" .PKGINFO | sed -n 's/^pkgname = //p')
     mkdir -p "$W/x/$name"
     bsdtar -xf "$p" -C "$W/x/$name" || die 1 "cannot unpack $p"
   done
-  # Every file name the set ships: a NEEDED library the set provides itself.
-  while IFS= read -r p; do set_files[${p##*/}]=1; done < <(find "$W/x" -type f -o -type l)
+  # The libraries the set provides itself: the names of its ELF files, and of its symlinks to
+  # them. Any other file of the set (a text file named like a soname) provides nothing.
+  for p in "$W"/x/*/; do
+    rows=$(py elf-names "$p") || die 1 "cannot list $(basename "$p")'s libraries"
+    while IFS= read -r so; do if [ -n "$so" ]; then set_libs[$so]=1; fi; done <<<"$rows"
+  done
   ldconfig || die 1 "ldconfig failed"
   while read -r so path; do
     if [ -z "${soname_path[$so]-}" ]; then soname_path[$so]=$path; fi
@@ -483,7 +540,7 @@ inspect_set() {
         [ -n "$so" ] || continue
         path=${soname_path[$so]-}
         if [ -z "$path" ]; then
-          [ -n "${set_files[$so]-}" ] && continue
+          [ -n "${set_libs[$so]-}" ] && continue
           die 6 "$name: /$rel needs $so, which neither the linker cache nor the set has"
         fi
         owner=${soname_owner[$so]-}
