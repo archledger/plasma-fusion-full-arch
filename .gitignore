@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Python's bytecode from a test run on a writable checkout; `reuse lint` would count it.
+__pycache__/

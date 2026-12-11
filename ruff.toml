@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Python style check: `ruff check` from the top directory, run by the lint job of
+# .github/workflows/checks.yml. It selects pyflakes (F) and pycodestyle's E4, E7, E9 and E501,
+# the groups archledger/plasma-fusion selects, with no exceptions and lines of at most 100
+# characters. That is stricter than plasma-fusion's ruff.toml, which ignores E401, E701, E702,
+# E731 and E741 for its existing code and allows 160 characters.
+
+line-length = 100
+
+[lint]
+select = ["E4", "E7", "E9", "E501", "F"]

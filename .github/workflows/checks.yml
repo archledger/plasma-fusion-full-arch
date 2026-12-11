@@ -1,0 +1,100 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The repository's own checks, on every pull request and every push to main:
+# - tests (required by the main branch's ruleset): the Python unit tests (tests/test_*.py) and
+#   the shell tests (tests/run-shell-tests.sh) in archlinux:base.
+# - lint: ruff (ruff.toml), ShellCheck over the tracked *.sh files, actionlint, zizmor and
+#   `reuse lint`, at the versions Arch packages, which the log prints. Not required: a new rule in
+#   a newer tool reports here without blocking a merge.
+
+name: checks
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+# Inside a container GitHub runs steps with sh by default; the scripts are bash.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: "tests"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: docker.io/library/archlinux:base
+    steps:
+      - name: Install the tests' tools (checkout runs inside the container)
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm --needed git python python-yaml github-cli gnupg shellcheck \
+            >/dev/null
+          # The versions the tests ran with (sed, not head, reads all of the output, so the
+          # version command never gets SIGPIPE under pipefail).
+          python --version
+          python -c 'import yaml; print("PyYAML", yaml.__version__)'
+          git --version
+          gh --version | sed -n 1p
+          gpg --version | sed -n 1p
+          shellcheck --version | sed -n 's/^version: /ShellCheck /p'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Python unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Shell tests
+        run: bash tests/run-shell-tests.sh
+
+  lint:
+    name: "lint"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: docker.io/library/archlinux:base
+    steps:
+      - name: Install the linters (checkout runs inside the container)
+        run: >-
+          pacman -Syu --noconfirm --needed git ruff shellcheck actionlint reuse zizmor
+          >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: ruff, ShellCheck, actionlint and reuse lint
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          status=0
+          # Each tool's version before it runs (sed reads all of the output: no SIGPIPE).
+          ruff --version
+          ruff check --no-cache --output-format github || status=1
+          shellcheck --version | sed -n 's/^version: /ShellCheck /p'
+          git ls-files -z '*.sh' | xargs -0 -r shellcheck -x || status=1
+          echo "actionlint $(actionlint -version | sed -n 1p)"
+          actionlint -color || status=1
+          reuse --version | sed -n 1p
+          reuse lint || status=1
+          exit $status
+
+      - name: zizmor
+        if: ${{ !cancelled() }}
+        env:
+          # The online audits (impostor commits, known-vulnerable actions) read GitHub's API.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          zizmor --version
+          zizmor --persona regular .
