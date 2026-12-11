@@ -47,6 +47,8 @@ _RUN_URL = re.compile(
     r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[1-9][0-9]*")
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
+# A record value: a version as the part's CMake found it, which never has an epoch (R20).
+_RECORDED = re.compile(r"[A-Za-z0-9._+~]+")
 _EXPECT_PAIR = re.compile(rf"({NAME})=({UPSTREAM})")
 
 
@@ -269,7 +271,8 @@ def _records(value: object) -> dict[str, dict[str, str]]:
             _fail(f"records.{part}", "empty or not a map of keys to versions")
         for key, version in record.items():
             _match(key, _KEY, f"records.{part}", "a record key")
-            _match(version, _UPSTREAM, f"records.{part}.{key}", "an upstream version")
+            _match(version, _RECORDED, f"records.{part}.{key}",
+                   "a version without an epoch (a record never carries one: ruling R20)")
     return value
 
 
@@ -441,8 +444,8 @@ def load_records(text: str) -> list[RecordRow]:
         if len(columns) != 4:
             _fail(where, "not four tab-separated columns (part, key, package, mode)")
         part, key, package, mode = columns
-        if part != "*" and not _KEY.fullmatch(part):
-            _fail(where, f"{part!r} is not a part or *")
+        if part != "*" and part not in PARTS:
+            _fail(where, f"{part!r} is not one of the parts {list(PARTS)} or *")
         if not _KEY.fullmatch(key) or not _NAME.fullmatch(package):
             _fail(where, f"{key!r} {package!r} is not a record key and a package name")
         if mode not in RECORD_MODES:

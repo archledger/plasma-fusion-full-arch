@@ -20,6 +20,7 @@ from arch_repo.manifest import (
     DB_BETA,
     DB_CANDIDATES,
     DB_LIVE,
+    PARTS,
     Approval,
     LinkGaps,
     ManifestError,
@@ -43,19 +44,7 @@ SET_NAMES = {
     "plasma-fusion-style", "plasma-fusion-full",
 }
 # archledger/plasma-fusion's packaging/arch/full-repo/records.tsv at recipes.ref (9ab68237).
-RECORDS_TSV = """\
-# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
-# SPDX-License-Identifier: CC0-1.0
-#
-# Tab-separated columns: part, key, package, mode; part * covers the key in every part.
-decoration\tkdecoration\tkdecoration\texact
-style\tkf\tkconfig\tignore
-navigation\tkwin\tkwin-fusion\tset
-settings\tkf\tkconfig\tignore
-quicklook\tkf\tkio\tignore
-copytext\tkf\tki18n\tignore
-*\tqt\tqt6-base\tpinned
-"""
+RECORDS_TSV = (ROOT / "tests" / "fixtures" / "records.tsv").read_text()
 APPROVAL = {
     "repo": "archledger/kwin", "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
     "context": "full-profile/arch", "state": "success", "description": "set=157",
@@ -201,6 +190,10 @@ class LoadTest(unittest.TestCase):
         self.assertRefused(d, "linked")
         self.assertRefused(dict(fixture(), image="docker.io/library/archlinux:latest"), "image")
         self.assertRefused(dict(fixture(), image=fixture()["image"][:-1]), "image")
+        # Ruling R20: a record is CMake's version, which never carries an epoch.
+        d = fixture()
+        d["records"]["decoration"]["kdecoration"] = "1:6.8.4"
+        self.assertRefused(d, "records.decoration.kdecoration")
         d = fixture()
         d["pins"]["plasma_group"] = {}
         self.assertRefused(d, "pins.plasma_group")
@@ -291,6 +284,19 @@ class RecordsTest(unittest.TestCase):
 
     def stale(self, **versions):
         return stale_records(self.m, self.table, dict(self.extra, **versions))
+
+    def test_the_real_records_table_loads(self):
+        # The six parts and the * row for Qt, as plasma-fusion's records.tsv has them.
+        self.assertEqual({row.part for row in self.table}, {*PARTS, "*"})
+        self.assertEqual(len(self.table), 7)
+
+    def test_a_row_for_no_part_is_refused(self):
+        lines = len(RECORDS_TSV.splitlines())
+        with self.assertRaises(ValueError) as cm:
+            load_records(RECORDS_TSV + "bogus\tqt\tqt6-base\texact\n")
+        self.assertTrue(str(cm.exception).startswith(f"records.tsv:{lines + 1}:"),
+                        str(cm.exception))
+        self.assertIn("bogus", str(cm.exception))
 
     def test_load_records(self):
         self.assertEqual(len(self.table), 7)

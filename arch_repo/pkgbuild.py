@@ -9,6 +9,15 @@ either value is refused. So is any other line that names pkgname or pkgver, othe
 $name or ${name} reference or a whole-line comment: a second or indented assignment, +=,
 declare, printf -v, eval, a pkgver() function, or an expansion such as ${pkgname[9]:=x}.
 
+A column-0 assignment is read only when every line before it, comments and blank lines aside, is
+plain top-level text. Otherwise bash might run it inside a function, a compound command, a
+backslash or list continuation, a heredoc or a multi-line string, where it sets nothing at the
+top level. So the reader refuses when an earlier line:
+- opens a function or a compound command;
+- ends in a backslash, &&, || or |;
+- opens a heredoc;
+- leaves a quote, a ( or a { open.
+
 That is not proof that bash would agree. bash can also set a variable through a name it builds
 at run time (eval or declare with an expanded name, say), which no static reading can see. The
 publish job's check-set.sh is the check that holds: it compares this answer with the name and
@@ -28,6 +37,12 @@ _PKGVER = re.compile(r"([A-Za-z0-9._+~]+)(?:[ \t]+(?:#.*)?)?")
 _AFTER_ARRAY = re.compile(r"(?:[ \t]+(?:#.*)?)?")
 # bash's default IFS, which splits the words of pkgname=(…).
 _IFS = re.compile(r"[ \t\n]+")
+# A line that opens a function (NAME() or the function keyword) or a compound command, at the
+# start of the line or after an operator: if, case, for, select, while, until, coproc, {, ( or [[.
+_OPENS = re.compile(r"^\s*[A-Za-z_][\w.:-]*\s*\(\s*\)|(?:^|[;&|(){}!])\s*(?:(?:if|case|for|"
+                    r"select|while|until|function|coproc)\b|\{|\(|\[\[)")
+# A list that goes on to the next line: a line ending in &&, || or |.
+_LIST_GOES_ON = re.compile(r"(?:&&|\|\|?)[ \t]*$")
 
 
 class PkgbuildError(ValueError):
@@ -55,6 +70,23 @@ def _assignments(lines: list[str]) -> dict[str, int]:
     return found
 
 
+def _not_plain(line: str) -> str | None:
+    """Why a column-0 line after this one might not be a top-level command, if it might not."""
+    if _OPENS.search(line):
+        return "opens a function or a compound command"
+    if line.endswith("\\"):
+        return "goes on to the next line with a backslash"
+    if "<<" in line:
+        return "opens a heredoc"
+    if any(line.count(quote) % 2 for quote in "'\"`"):
+        return "leaves a quote open"
+    if line.count("(") > line.count(")") or line.count("{") > line.count("}"):
+        return "leaves a ( or { open"
+    if _LIST_GOES_ON.search(line):
+        return "goes on to the next line with &&, || or |"
+    return None
+
+
 def static_names_and_version(text: str) -> tuple[list[str], str]:
     """pkgname's words and pkgver, read without executing anything; PkgbuildError otherwise."""
     lines = text.split("\n")
@@ -66,6 +98,20 @@ def static_names_and_version(text: str) -> tuple[list[str], str]:
         raise PkgbuildError("pkgname is not a plain array, pkgname=(…)")
     if not _AFTER_ARRAY.fullmatch(rest[close + 1:].split("\n", 1)[0]):
         raise PkgbuildError("more than pkgname=(…) on its closing line")
+    # A column-0 assignment is top-level only if no line before it could have put it inside
+    # something else. So every earlier line, apart from comments, blank lines and the two
+    # assignments themselves (read by their own rules), must be plain top-level text. This
+    # refuses rather than models bash, and a recipe that puts pkgname and pkgver first passes.
+    names_end = at["pkgname"] + rest[:close].count("\n")
+    own = {*range(at["pkgname"], names_end + 1), at["pkgver"]}
+    for i in range(max(at["pkgname"], at["pkgver"])):
+        line = lines[i]
+        if i in own or not line.strip() or line.lstrip().startswith("#"):
+            continue
+        why = _not_plain(line)
+        if why:
+            raise PkgbuildError(f"line {i + 1} {why} before pkgname=(…) or pkgver=: only "
+                                "plain top-level lines may come before them")
     # A $, backquote, quote, parenthesis, backslash or # makes a word that is not a name.
     names = [word for word in _IFS.split(rest[1:close]) if word]
     for name in names:

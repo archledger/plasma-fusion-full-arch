@@ -13,6 +13,9 @@ from pathlib import Path
 from arch_repo.pkgbuild import PkgbuildError, static_names_and_version
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "PKGBUILD-0.9.0"
+# plasma-fusion's stamp.sh plasma-fusion (recipes 9ab68237) on its v0.9.1 PKGBUILD: --from commit,
+# --pkgrel 157, with tools/tests/packages/fixtures/pins-6.8.4.json.
+FULL = FIXTURE.with_name("PKGBUILD-0.9.1-full")
 SEVEN = [
     "plasma-fusion", "plasma-fusion-decoration", "plasma-fusion-settings",
     "plasma-fusion-navigation", "plasma-fusion-quicklook", "plasma-fusion-copytext",
@@ -61,6 +64,34 @@ class StaticPkgbuildTest(unittest.TestCase):
             PLAIN + ": ${pkgname[9]:=evil}\n",
             PLAIN + ": ${pkgver:=2}\n",
             PLAIN + ": ${pkgver=2}\n",
+        ):
+            self.assertRefused(text)
+
+    def test_reads_the_full_profile_recipe(self):
+        self.assertEqual(static_names_and_version(FULL.read_text()), (SEVEN, "0.9.1"))
+
+    def test_reads_either_order(self):
+        self.assertEqual(static_names_and_version("pkgver=1\npkgname=(a\n  b)\n"),
+                         (["a", "b"], "1"))
+
+    def test_refuses_an_assignment_inside_a_block_or_a_continuation(self):
+        # Column-0 lines that bash never runs as top-level assignments, because an earlier line
+        # opened a function, a compound command, a continuation, a heredoc or a string.
+        for text in (
+            "package() {\npkgname=(evil)\npkgver=9\n}\n",  # the review's case
+            "pkgname=(a)\nif false; then\npkgver=9\nfi\n",
+            "pkgname=(a)\necho \\\npkgver=9\n",
+            "pkgname=(a)\ncat <<EOF\npkgver=9\nEOF\n",
+            'pkgname=(a)\npkgdesc="a\npkgver=9\n"\n',
+            "pkgname=(a)\nx='\npkgver=9\n'\n",
+            # The same family, beyond the ruling's list: an open array or command substitution,
+            # a list continued after &&, a compound command after an operator, a backquote.
+            "pkgname=(a)\nfoo=(\npkgver=9\n)\n",
+            "pkgname=(a)\nfalse &&\npkgver=9\n",
+            "pkgname=(a)\ntrue && while false; do\npkgver=9\ndone\n",
+            "pkgname=(a)\nx=`\npkgver=9\n`\n",
+            "pkgver=1\nfunction f {\npkgname=(evil)\n}\n",
+            "pkgver=1\ncase x in\ny)\npkgname=(evil)\n;;\nesac\n",
         ):
             self.assertRefused(text)
 
