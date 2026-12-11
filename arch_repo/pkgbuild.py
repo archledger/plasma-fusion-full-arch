@@ -9,10 +9,14 @@ either value is refused. So is any other line that names pkgname or pkgver, othe
 $name or ${name} reference or a whole-line comment: a second or indented assignment, +=,
 declare, printf -v, eval, a pkgver() function, or an expansion such as ${pkgname[9]:=x}.
 
+To bash, only a space and a tab are blanks. A line that starts with any other character Python
+calls whitespace (\\x0c, \\r, \\xa0, …) is a command to bash, not a comment, and is read as one
+here. A NUL byte anywhere is refused: bash's source drops it, so pkg<NUL>ver=2 sets pkgver.
+
 A column-0 assignment is read only when every line before the later of the two is on an
 allowlist of plain top-level text:
-- a comment: # at the start of the line, after optional whitespace;
-- a blank line;
+- a comment: # at the start of the line, after optional spaces or tabs;
+- a blank line: nothing, or only spaces or tabs;
 - NAME=word, where NAME is a shell identifier and word holds no quote, $, \\, (, ), {, }, ;, &,
   |, <, >, backquote or whitespace;
 - the lines of the pkgname=(…) array itself, which have their own rule.
@@ -40,6 +44,9 @@ _PKGVER = re.compile(rf"({PKGVER})(?:[ \t]+(?:#.*)?)?")
 _AFTER_ARRAY = re.compile(r"(?:[ \t]+(?:#.*)?)?")
 # bash's default IFS, which splits the words of pkgname=(…).
 _IFS = re.compile(r"[ \t\n]+")
+# A comment and a blank line as bash reads them: its only blanks are a space and a tab.
+_COMMENT = re.compile(r"[ \t]*#")
+_BLANK = re.compile(r"[ \t]*")
 # The allowlist's NAME=word line.
 _PLAIN_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[^'\"$\\(){};&|<>`\s]*")
 
@@ -52,7 +59,7 @@ def _assignments(lines: list[str]) -> dict[str, int]:
     """The line index of the one top-level assignment of pkgname and of pkgver."""
     found: dict[str, int] = {}
     for i, line in enumerate(lines):
-        if line.lstrip().startswith("#"):
+        if _COMMENT.match(line):
             continue
         for m in _MENTION.finditer(line):
             before, word, after = m.groups()
@@ -71,13 +78,16 @@ def _assignments(lines: list[str]) -> dict[str, int]:
 
 def _plain(line: str) -> bool:
     """Whether a line is on the allowlist: a comment, a blank line or NAME=word."""
-    return (not line.strip() or line.lstrip().startswith("#")
-            or bool(_PLAIN_ASSIGNMENT.fullmatch(line)))
+    return bool(_BLANK.fullmatch(line) or _COMMENT.match(line)
+                or _PLAIN_ASSIGNMENT.fullmatch(line))
 
 
 def static_names_and_version(text: str) -> tuple[list[str], str]:
     """pkgname's words and pkgver, read without executing anything; PkgbuildError otherwise."""
     lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if "\x00" in line:
+            raise PkgbuildError(f"line {i + 1} holds a NUL byte, which bash's source drops")
     at = _assignments(lines)
 
     rest = "\n".join(lines[at["pkgname"]:])[len("pkgname="):]

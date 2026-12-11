@@ -61,6 +61,17 @@ NOT_TOP_LEVEL = (
     "pkgname=(a)\ntrue |&\npkgver=9\n",
 )
 
+# Characters Python's str.strip() takes for whitespace and bash does not: to bash only a space
+# and a tab are blanks, so a line starting with one of these is a command, not a comment.
+NOT_BLANKS = ("\x0b", "\x0c", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\x85", "\xa0", "　")
+# For each: bash runs `<char>#` as a command, then the if block that holds pkgver=9, which it
+# never sets; and, after the assignments, bash runs `<char>#` and then sets pkgver=2.
+BEFORE_LOOKALIKE = tuple(f"pkgname=(a)\n{c}# ; if false; then\npkgver=9\nfi\n"
+                         for c in NOT_BLANKS)
+AFTER_LOOKALIKE = tuple(f"{PLAIN}{c}# ; pkgver=2\n" for c in NOT_BLANKS)
+# bash's source drops a NUL byte, so pkg<NUL>ver=2 sets pkgver=2.
+NUL_AFTER = PLAIN + "pkg\x00ver=2\n"
+
 
 class StaticPkgbuildTest(unittest.TestCase):
     def assertRefused(self, text: str):
@@ -117,6 +128,33 @@ class StaticPkgbuildTest(unittest.TestCase):
         # opened a function, a compound command, a continuation, a heredoc or a string.
         for text in NOT_TOP_LEVEL:
             self.assertRefused(text)
+
+    def test_only_space_and_tab_are_blanks(self):
+        for char, before, after in zip(NOT_BLANKS, BEFORE_LOOKALIKE, AFTER_LOOKALIKE):
+            with self.subTest(char=repr(char)):
+                # Before the assignments: not a comment, so not on the allowlist.
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(before)
+                self.assertIn("line 2 ", str(cm.exception))
+                # A line of only that character is not blank either.
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(f"{char}\n{PLAIN}")
+                self.assertIn("line 1 ", str(cm.exception))
+                # After them: not a comment, so its pkgver is a mention outside an assignment.
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(after)
+                self.assertIn("line 4: pkgver outside", str(cm.exception))
+        # Spaces and tabs are blanks, before a comment and on a line of their own.
+        self.assertEqual(static_names_and_version(" \t\n \t# c\n" + PLAIN + "\t# pkgver=2\n"),
+                         (["a", "b", "c"], "1.2.3"))
+
+    def test_refuses_a_nul_byte(self):
+        for text, line in ((NUL_AFTER, 4), ("x=a\x00b\n" + PLAIN, 1), ("# a\x00b\n" + PLAIN, 1),
+                           ("pkgname=(a b\x00)\npkgver=1\n", 1)):
+            with self.subTest(text=text):
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(text)
+                self.assertIn(f"line {line} holds a NUL byte", str(cm.exception))
 
     def test_only_plain_lines_come_before_the_assignments(self):
         # The allowlist: comments, blank lines, NAME=word and the pkgname array itself.
