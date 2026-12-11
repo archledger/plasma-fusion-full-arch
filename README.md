@@ -55,6 +55,23 @@ Server = https://github.com/archledger/plasma-fusion-full-arch/releases/download
 A candidates database holds one set at a time, and `current-<database>.json` names it. Every set
 also leaves its manifest `set-<R>.json` and its database `set-<R>.db` there.
 
+The publisher refuses sets older than the database's current or archived set manifests.
+It uploads packages before the snapshots and database aliases, then removes known older
+packages and signatures for that database using the retained manifests. The snapshots and
+trial keys stay available.
+
+### Recovering a partial candidates upload
+
+`gh release upload --clobber` deletes a mutable alias before uploading its replacement. The
+alias can be missing or the database and its signature temporarily out of sync. Retrying with
+the same signed output skips unchanged assets and resumes cleanup. If a hosted job failed after
+reaching upload, dispatch a fresh build for a new set number: rerunning the signing job can produce
+different signature bytes and collide with immutable assets. The publisher refuses such collisions.
+
+A failed upload can leave an empty `starter` asset. The publisher never uses or automatically
+deletes it. If it occupies an alias the fresh set needs, a maintainer must inspect the failed
+asset before recovery. Package assets without a verified archived manifest are left in place.
+
 ## Sets
 
 A set is one build of the nine packages. All of them carry the same `pkgrel`, R, which is the
@@ -140,7 +157,9 @@ own repositories, which would affect Arch's own builds the same way.
 
 `check-set.sh` compares the requested sources and versions with `set.json`, the static Plasma
 Fusion PKGBUILD text and each package's `.PKGINFO`. It checks the metapackage's exact package
-pins and Plasma holds. The verifier also checks both owner-signed tags for a rebuild.
+pins and Plasma holds. It requires `--run-url` from the trusted runner context, `image` from the
+workflow checkout's `image.ref`, and an empty `approval` list. The verifier also checks both
+owner-signed tags for a rebuild.
 
 On success, the publisher downloads the same immutable artifact ID from the same run. The
 `repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package

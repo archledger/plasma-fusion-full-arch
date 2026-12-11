@@ -378,8 +378,9 @@ jobs:
           request=$(mktemp)
           trap 'rm -f -- "$request"' EXIT
           printf '%s\n' "$BUILD_INPUTS" >"$request"
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
           bin/check-set.sh --inputs "$request" --pf-pkgbuild-text "$PF_PKGBUILD" \
-            --set "$SET" "$SET_DIR"
+            --set "$SET" --run-url "$run_url" "$SET_DIR"
 
       - name: Verify the owner's KWin and Plasma Fusion tags on rebuilds
         id: rebuild-tags

@@ -4,6 +4,7 @@
 set -euo pipefail
 work=$1
 pkgbuild=$work/PKGBUILD
+run_url=https://github.com/archledger/plasma-fusion-full-arch/actions/runs/20000000057
 cat >"$pkgbuild" <<'RECIPE'
 pkgbase=plasma-fusion
 pkgname=(plasma-fusion plasma-fusion-decoration plasma-fusion-settings
@@ -15,7 +16,7 @@ RECIPE
 run_check() {
   local expected=$1 why=$2 status=0
   bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
-    --set 157 "$setdir" >"$work/output" 2>&1 || status=$?
+    --set 157 --run-url "$run_url" "$setdir" >"$work/output" 2>&1 || status=$?
   if [ "$status" != "$expected" ] ||
     { [ -n "$why" ] && ! grep -Fq -- "$why" "$work/output"; }; then
     cat "$work/output" >&2
@@ -37,6 +38,38 @@ setdir=$work/valid
 bash tests/make-fixture-set.sh "$setdir"
 run_check 0 ''
 echo "  OK requested set"
+
+cp "$setdir/set.json" "$work/requested-set.json"
+for field in run_url image approval; do
+  python - "$work/requested-set.json" "$setdir/set.json" "$field" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, output, field = sys.argv[1:]
+manifest = json.loads(Path(source).read_text())
+values = {
+    "run_url": "https://github.com/archledger/plasma-fusion-full-arch/actions/runs/20000000058",
+    "image": "docker.io/library/archlinux@sha256:" + "0" * 64,
+    "approval": [{
+        "repo": "archledger/kwin", "commit": "a" * 40, "context": "full-profile/arch",
+        "state": "success", "description": "set=157", "target_url": None,
+        "created_at": "2026-12-11T06:00:00Z",
+    }],
+}
+manifest[field] = values[field]
+Path(output).write_text(json.dumps(manifest) + "\n")
+PY
+  run_check 2 "set.json $field"
+  echo "  OK otherwise-valid $field cannot override the trusted build context"
+done
+mv "$work/requested-set.json" "$setdir/set.json"
+status=0
+bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
+  --set 157 "$setdir" >"$work/output" 2>&1 || status=$?
+test "$status" = 2
+grep -Fq -- '--run-url' "$work/output"
+echo "  OK check-set requires the trusted run URL"
 
 kwin=$setdir/kwin-fusion-6.8.4.pf1-157-x86_64.pkg.tar.zst
 mv "$kwin" "$work/original"

@@ -200,6 +200,12 @@ def check(args) -> int:
         raise ValueError("inputs must be a JSON object")
     if str(manifest.set) != args.set:
         raise ValueError("set number differs from the request")
+    if manifest.run_url != args.run_url:
+        raise ValueError("set.json run_url differs from the trusted build run URL")
+    if manifest.image != text(ROOT / "image.ref").strip():
+        raise ValueError("set.json image differs from image.ref at the workflow commit")
+    if manifest.approval:
+        raise ValueError("set.json approval must be empty for a new build")
     for key in ("kind", "target", "signing"):
         if getattr(manifest, key) != inputs[key]:
             raise ValueError(f"{key} differs from the request")
@@ -276,6 +282,7 @@ def main() -> int:
     check_set.add_argument("--inputs", type=Path, required=True)
     check_set.add_argument("--pf-pkgbuild-text", type=Path, required=True)
     check_set.add_argument("--set", required=True)
+    check_set.add_argument("--run-url", required=True, help="the trusted build workflow run URL")
     check_set.add_argument("setdir", type=Path)
     check_set.set_defaults(action=check, error_code=2)
 

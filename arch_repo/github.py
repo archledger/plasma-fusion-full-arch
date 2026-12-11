@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .manifest import DB_BETA, DB_CANDIDATES, candidate_db, load, no_repeated_keys
+from .manifest import DB_BETA, DB_CANDIDATES, Manifest, candidate_db, load, no_repeated_keys
 from .publish import REPO, digest, files, text
 
 
@@ -48,6 +48,27 @@ def positive_int(value: object) -> int:
     if type(value) is not int or value <= 0:
         raise ValueError("GitHub response has an invalid numeric id")
     return value
+
+
+def release_manifest(releases: str, asset: dict) -> Manifest | None:
+    """Read a complete manifest, or ignore a zero-byte starter left by a failed upload."""
+    name = asset["name"]
+    if asset["state"] == "starter" and asset.get("size") == 0:
+        return None
+    if asset["state"] != "uploaded":
+        raise ValueError(f"{name}: expected an uploaded manifest")
+    try:
+        asset_id = positive_int(asset["id"])
+        data = gh("api", f"{releases}/assets/{asset_id}", "-H", "Accept: application/octet-stream")
+        if f"sha256:{hashlib.sha256(data).hexdigest()}" != asset["digest"]:
+            raise ValueError("downloaded bytes do not match asset digest")
+        return load(data.decode())
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from None
+
+
+def asset_matches(path: Path, asset: dict) -> bool:
+    return asset["state"] == "uploaded" and asset["digest"] == f"sha256:{digest(path)}"
 
 
 def candidates(args) -> None:
@@ -89,19 +110,34 @@ def candidates(args) -> None:
     remote = {a["name"]: a for a in pages(f"{releases}/{release_id}/assets?per_page=100")}
 
     current_name = f"current-{db}.json"
+    latest = 0
     old_files = set()
     if current_name in remote:
-        asset = positive_int(remote[current_name]["id"])
-        current = gh("api", f"{releases}/assets/{asset}", "-H", "Accept: application/octet-stream")
-        if f"sha256:{hashlib.sha256(current).hexdigest()}" != remote[current_name]["digest"]:
-            raise ValueError(f"{current_name}: downloaded bytes do not match asset digest")
-        old = load(current.decode())
-        if old.kind != "candidate" or candidate_db(old.target) != db:
-            raise ValueError(f"{current_name} belongs to another database")
-        old_files = {p.file for p in old.packages}
+        old = release_manifest(releases, remote[current_name])
+        if old is not None:
+            if old.kind != "candidate" or candidate_db(old.target) != db:
+                raise ValueError(f"{current_name} belongs to another database")
+            latest = old.set
+    # The alias can disappear during clobber or advance before pruning finishes. Retained
+    # manifests still identify what was published and which files are safe to retire.
+    for name, asset in sorted(remote.items()):
+        if not re.fullmatch(r"set-[0-9]+\.json", name):
+            continue
+        old = release_manifest(releases, asset)
+        if old is None:
+            continue
+        if name != f"set-{old.set}.json":
+            raise ValueError(f"{name}: filename does not match manifest set {old.set}")
+        if old.kind == "candidate" and candidate_db(old.target) == db:
+            latest = max(latest, old.set)
+            if old.set < manifest.set:
+                old_files.update(p.file for p in old.packages)
+    if manifest.set < latest:
+        raise ValueError(f"cannot publish set {manifest.set}: {db} has newer set {latest}")
 
     def upload(paths: list[Path], clobber: bool = False) -> None:
-        new = [str(p.absolute()) for p in paths if clobber or p.name not in remote]
+        new = [str(p.absolute()) for p in paths
+               if p.name not in remote or (clobber and not asset_matches(p, remote[p.name]))]
         if new:
             gh("release", "upload", "candidates", "--repo", args.repo,
                *new, *(["--clobber"] if clobber else []))
@@ -117,10 +153,12 @@ def candidates(args) -> None:
         groups = [packages, [snapshot], [archive_db], trial]
         for group in groups:
             for path in group:
-                if path.name in remote:
-                    asset = remote[path.name]
-                    if asset["state"] != "uploaded" or asset["digest"] != f"sha256:{digest(path)}":
-                        raise Collision(f"{path.name}: existing asset has a different digest")
+                if path.name in remote and not asset_matches(path, remote[path.name]):
+                    raise Collision(f"{path.name}: existing asset is incomplete or has "
+                                    "a different digest")
+        for path in (*db_files, current):
+            if path.name in remote and remote[path.name]["state"] != "uploaded":
+                raise ValueError(f"{path.name}: incomplete upload requires maintainer review")
         for group in groups:
             upload(group)
         upload(db_files, clobber=True)
@@ -129,7 +167,7 @@ def candidates(args) -> None:
     superseded = old_files - {p.file for p in manifest.packages}
     for name in sorted(superseded):
         for obsolete in (name, f"{name}.sig"):
-            if obsolete in remote:
+            if obsolete in remote and remote[obsolete]["state"] == "uploaded":
                 gh("release", "delete-asset", "candidates", obsolete, "--repo", args.repo, "--yes")
 
 

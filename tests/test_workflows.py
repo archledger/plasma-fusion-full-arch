@@ -874,6 +874,9 @@ class PublishWorkflowTest(unittest.TestCase):
             self.assertIn(f"{var} {value}", provenance["run"])
         self.assertIn("gh api", recipe["run"])
         self.assertIn("bin/check-set.sh", check_set["run"])
+        self.assertIn('run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID',
+                      check_set["run"])
+        self.assertIn('--run-url "$run_url"', check_set["run"])
         self.assertEqual(check_set["env"]["BUILD_INPUTS"], "${{ toJSON(inputs) }}")
         self.assertEqual(normalised(tags["if"]), "${{ inputs.kind == 'rebuild' }}")
         self.assertFalse(continues_on_error(tags), tags)
