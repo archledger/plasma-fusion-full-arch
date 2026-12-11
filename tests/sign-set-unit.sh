@@ -25,6 +25,24 @@ sign 2 throwaway --db plasma-fusion-full --throwaway --keys-dir keys "$setdir" "
 test ! -e "$out"
 echo "  OK throwaway refuses the live database"
 
+repo_set=$work/repo-set
+bash tests/make-fixture-set.sh "$repo_set"
+mkdir "$work/live-stage"
+status=0
+python -m arch_repo.publish prepare-sign plasma-fusion-full repo "$repo_set" "$work/live-stage" \
+  >"$work/log" 2>&1 || status=$?
+if [ "$status" != 2 ] || ! grep -Fq 'live database signing is disabled' "$work/log"; then
+  cat "$work/log" >&2
+  echo "expected live database refusal before staging, got exit $status" >&2
+  exit 1
+fi
+test -z "$(ls -A "$work/live-stage")"
+unset UNSET_REPO_TEST_KEY
+sign 2 'live database signing is disabled' --db plasma-fusion-full \
+  --key-env UNSET_REPO_TEST_KEY --keys-dir keys "$repo_set" "$work/live"
+test ! -e "$work/live"
+echo "  OK repository mode refuses the live database before staging or looking up the key"
+
 sign 0 'trial key fingerprint:' --db "$db" --throwaway --keys-dir keys "$setdir" "$out"
 test "$(sha256sum <"$setdir/set.json")" = "$(sha256sum <"$out/set.json")"
 GNUPGHOME=$(mktemp -d "$work/keyring.XXXXXX")
@@ -52,8 +70,7 @@ sign 2 sha256 --db "$db" --throwaway --keys-dir keys "$setdir" "$work/changed"
 test ! -e "$work/changed"
 echo "  OK signer independently rechecks digests"
 
-setdir=$work/real
-bash tests/make-fixture-set.sh "$setdir"
+setdir=$repo_set
 gpg --batch --pinentry-mode loopback --passphrase '' \
   --quick-generate-key 'Forbidden Fixture <forbidden@example.test>' ed25519 sign 1d \
   >"$work/gpg" 2>&1

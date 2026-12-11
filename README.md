@@ -166,8 +166,8 @@ On success, the publisher downloads the same immutable artifact ID from the same
 `repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package
 digests again and signs the packages and database files in a temporary keyring. A trial key
 can sign only a candidate; its public key is published with the set, and its fingerprint
-appears in the signing log and job summary. Rebuilds stop after verification until live
-publication is wired up.
+appears in the signing log and job summary. Rebuilds stop after verification, and the signer
+refuses the live database in either signing mode until live publication is wired up.
 
 ## When something fails
 

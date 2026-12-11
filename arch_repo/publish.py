@@ -254,13 +254,14 @@ def check(args) -> int:
 
 
 def prepare_sign(args) -> int:
+    if args.db == DB_LIVE:
+        raise ValueError("live database signing is disabled until live publication is enabled")
     entries = files(args.setdir)
     data = regular(args.setdir / "set.json").read_bytes()
     manifest = load(data.decode())
     if manifest.signing != args.signing:
         raise ValueError("signing mode differs from set.json")
-    if args.db != DB_LIVE and (manifest.kind != "candidate"
-                               or args.db != candidate_db(manifest.target)):
+    if manifest.kind != "candidate" or args.db != candidate_db(manifest.target):
         raise ValueError("database does not match the candidate target")
     check_packages(args.setdir, manifest, entries, copy_to=args.stage)
     (args.stage / "set.json").write_bytes(data)
