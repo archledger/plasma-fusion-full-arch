@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Literal
 
 from .tags import is_tag_name
-from .versions import FULL, NAME, PKGVER, UPSTREAM, upstream, vercmp
+from .versions import FULL, NAME, PKGVER, UPSTREAM, upstream, vercmp, within
 
 # The pacman databases: live, and the candidates of extra or testing, and of kde-unstable.
 DB_LIVE = "plasma-fusion-full"
@@ -232,6 +232,13 @@ def _pins(value: object) -> dict:
         _fail("pins.bounds", "not [min, max]")
     for i, bound in enumerate(bounds):
         _match(bound, _UPSTREAM, f"pins.bounds[{i}]", "an upstream version")
+    # In pacman's order, or every within() of the series is false. pins.plasma is the version
+    # pins.sh derives the bounds from (plasma-workspace's), so it lies inside them.
+    low, high = bounds
+    if vercmp(low, high) >= 0:
+        _fail("pins.bounds", f"{bounds!r}: min is not below max (vercmp)")
+    if not within(p["plasma"], (low, high)):
+        _fail("pins.plasma", f"{p['plasma']} is outside pins.bounds [{low}, {high})")
     group = _versions(p["plasma_group"], "pins.plasma_group")
     held = set(_names(p["plasma_held_depends"], "pins.plasma_held_depends"))
     conflicts = set(_names(p["plasma_held_conflicts"], "pins.plasma_held_conflicts"))
@@ -435,7 +442,8 @@ def link_gaps(m: Manifest, versions: dict[str, str | None]) -> LinkGaps:
 
 def load_records(text: str) -> list[RecordRow]:
     """plasma-fusion's records.tsv: tab-separated part, key, package and mode per line."""
-    rows, seen = [], set()
+    rows: list[RecordRow] = []
+    seen: dict[tuple[str, str], tuple[int, str]] = {}  # (part, key) -> (line, its row's part)
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
@@ -450,9 +458,14 @@ def load_records(text: str) -> list[RecordRow]:
             _fail(where, f"{key!r} {package!r} is not a record key and a package name")
         if mode not in RECORD_MODES:
             _fail(where, f"{mode!r} is not one of {list(RECORD_MODES)}")
-        if (part, key) in seen:
-            _fail(where, f"a second row for {part} {key}")
-        seen.add((part, key))
+        # A * row covers its key in every part, so it overlaps any other row for that key.
+        for covered in (PARTS if part == "*" else (part,)):
+            if (covered, key) in seen:
+                line, other = seen[covered, key]
+                star = " (a * row covers its key in every part)" if "*" in (part, other) else ""
+                _fail(where, f"the {part} {key} row overlaps records.tsv:{line} on "
+                      f"{covered} {key}{star}")
+            seen[covered, key] = (number, part)
         rows.append(RecordRow(part, key, package, mode))
     return rows
 

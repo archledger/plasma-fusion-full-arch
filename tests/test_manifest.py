@@ -218,6 +218,22 @@ class LoadTest(unittest.TestCase):
         d["approval"] = [dict(APPROVAL, state="failure")]
         self.assertRefused(d, "approval[0].state")
 
+    def test_bounds_hold_the_series(self):
+        # min < max by vercmp, and the series' own Plasma version (pins.plasma, which pins.sh
+        # derives bounds from) is in [min, max): otherwise every within() is false.
+        for bounds in (["6.8.80", "6.8.0"], ["6.8.0", "6.8.0"]):
+            d = fixture()
+            d["pins"]["bounds"] = bounds
+            self.assertRefused(d, "pins.bounds")
+        for plasma in ("6.8.80", "6.7.5", "6.8.90"):
+            d = fixture()
+            d["pins"]["plasma"] = plasma
+            self.assertRefused(d, "pins.plasma")
+        # Order is pacman's, not the strings': 6.9.80 is below 6.10.80.
+        d = fixture()
+        d["pins"].update(plasma="6.9.90", bounds=["6.9.80", "6.10.80"])
+        self.assertEqual(load(json.dumps(d)).pins["bounds"], ["6.9.80", "6.10.80"])
+
     def test_pins_keep_pins_sh_shape(self):
         d = fixture()
         d["pins"]["built_against"] = d["built_against"]
@@ -297,6 +313,18 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(str(cm.exception).startswith(f"records.tsv:{lines + 1}:"),
                         str(cm.exception))
         self.assertIn("bogus", str(cm.exception))
+
+    def test_a_star_row_overlapping_a_part_row_is_refused(self):
+        # A * row covers its key in every part, so stale_records would read decoration's qt twice.
+        star, part = "*\tqt\tqt6-base\texact\n", "decoration\tqt\tqt6-base\texact\n"
+        for text in (star + part, part + star):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError) as cm:
+                    load_records(text)
+                self.assertIn("records.tsv:2", str(cm.exception))
+                self.assertIn("records.tsv:1", str(cm.exception))
+        with self.assertRaises(ValueError):
+            load_records(star + star)
 
     def test_load_records(self):
         self.assertEqual(len(self.table), 7)
