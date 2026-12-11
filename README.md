@@ -10,11 +10,9 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. So far this repository holds its pins, its checks, the code the workflows
-share (`arch_repo/`), and the build workflow, which builds one set and keeps it as an artifact.
-The shared code reads a set's manifest, compares versions as pacman does, reads a PKGBUILD's
-package names without running it, and checks the owner's signed tags. The publish and watch
-workflows come next. Nothing is published yet, and the repository key does not exist.
+Status: being set up. The build workflow builds, attests and retains a set as an artifact.
+The candidate publishing scripts have local tests. The publisher and watch jobs are pending,
+nothing is published yet, and the repository key does not exist.
 
 ## Why a separate repository
 
@@ -134,6 +132,19 @@ the only job with `id-token: write`, and it checks nothing out and builds nothin
 `set-<R>` from its own run, checks it again, and attests it. The fork's `Containerfile.arch` is
 built in the `build` job, so it never runs where the token is.
 
+## Provenance and signing
+
+The provenance gate verifies that each package's SHA-256 was attested by the pinned build
+workflow, in the expected run and from the expected commit on `main`. Provenance cannot catch a
+compromised package inside Arch's own repositories, which would affect Arch's own builds the same
+way.
+
+Before signing, `check-set.sh` compares the requested sources and versions with `set.json`, the
+static Plasma Fusion PKGBUILD text and each package's `.PKGINFO`. It also checks the metapackage's
+exact package pins and Plasma holds. `sign-set.sh` checks the digests again and signs all nine
+packages and both pacman databases in a temporary keyring. A trial key can sign only a candidate;
+its public key is published with the set and its fingerprint is printed in the signing log.
+
 ## When something fails
 
 Failures become issues in this repository, labelled `arch-repo`, one per condition: a build that
@@ -152,7 +163,7 @@ rotation and revocation are written here when it is made.
 ## Pins
 
 - `recipes.ref`: the archledger/plasma-fusion commit whose `packaging/arch/` recipes builds use
-  by default.
+  by default. When bumping it, keep `lib/rules.sh` byte-identical to the rules at that commit.
 - `image.ref`: the Arch container image builds start from, by digest. To move it, pull
   `docker.io/library/archlinux:latest`, write `docker.io/library/archlinux@` followed by
   `podman image inspect --format '{{.Digest}}' docker.io/library/archlinux:latest` into it, and
@@ -170,10 +181,11 @@ rotation and revocation are written here when it is made.
 
 `checks.yml` runs `tests` and `lint` on every pull request and every push to `main`, and
 `commits.yml` runs `DCO and attribution`, archledger/plasma-fusion's commit rules. The `main`
-ruleset requires `tests` and `DCO and attribution`. The tests run in a container:
+ruleset requires `tests` and `DCO and attribution`. The tests run in a container. Set `GH_TOKEN`
+to a token that can read the public recipe used by the rules-copy test:
 
 ```sh
-podman run --rm -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:base sh -c '
+podman run --rm -e GH_TOKEN -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:base sh -c '
   pacman -Syu --noconfirm python python-yaml github-cli git gnupg shellcheck >/dev/null &&
   python -m unittest discover -s tests -v && bash tests/run-shell-tests.sh'
 ```

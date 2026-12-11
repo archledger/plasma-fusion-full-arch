@@ -1,0 +1,302 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read the build artifact as data at the publication boundary."""
+
+import argparse
+import hashlib
+import json
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from .manifest import (
+    DB_LIVE,
+    SET_NAMES,
+    Manifest,
+    Package,
+    Source,
+    Sources,
+    candidate_db,
+    load,
+    no_repeated_keys,
+)
+from .pkgbuild import static_names_and_version
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA = re.compile(r"[0-9a-f]{40}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+DECIMAL = re.compile(r"[1-9][0-9]*")
+REPO = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+")
+PACKAGE_FILE = re.compile(r"[A-Za-z0-9@_+][A-Za-z0-9@._+:~+-]*\.pkg\.tar\.zst")
+# makepkg's write_pkginfo fields. repo-add uses these keys as shell variable names.
+PKGINFO_FIELDS = frozenset(
+    "pkgname pkgbase pkgver pkgdesc url builddate packager size arch license replaces group "
+    "conflict provides backup depend optdepend makedepend checkdepend xdata".split()
+)
+
+
+def regular(path: Path) -> Path:
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"{path.name!r} must be a regular file")
+    return path
+
+
+def files(directory: Path) -> dict[str, Path]:
+    if not stat.S_ISDIR(directory.lstat().st_mode):
+        raise ValueError("the set path must be a real directory")
+    return {path.name: regular(path) for path in sorted(directory.iterdir())}
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as inp:
+        return hashlib.file_digest(inp, "sha256").hexdigest()
+
+
+def text(path: Path) -> str:
+    return regular(path).read_text(encoding="utf-8")
+
+
+def run_output(args: list[str]) -> bytes:
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL).stdout
+
+
+def attestation_reason(result: object, name: str, sha: str, repo: str, run_id: str,
+                       attempt: int, commit: str) -> str | None:
+    missing = f"no attestation for {name}"
+    if not isinstance(result, list):
+        return missing
+    invocation = re.compile(
+        rf"https://github\.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)"
+        r"/attempts/([1-9][0-9]*)")
+    reason, priority = missing, 0
+    for entry in result:
+        try:
+            verification = entry["verificationResult"]
+            cert = verification["signature"]["certificate"]
+            run = invocation.fullmatch(cert["runInvocationURI"])
+            if run is None:
+                continue
+            if cert["sourceRepositoryDigest"] != commit:
+                why, rank = f"{name}'s attestation is for another commit", 1
+            elif run[1] != run_id:
+                why, rank = f"{name} was attested by run {run[1]}, this is run {run_id}", 2
+            elif int(run[2]) > attempt:
+                why, rank = f"{name} was attested by a later attempt ({run[2]})", 3
+            else:
+                subjects = verification["statement"]["subject"]
+                hashes = [s["digest"]["sha256"] for s in subjects if s["name"] == name]
+                if sha in hashes:
+                    return None
+                other = next((h for h in hashes if isinstance(h, str) and SHA256.fullmatch(h)),
+                             None)
+                why = (f"{name}'s digest {sha} differs from its attestation's {other}"
+                       if other else f"{name} is not a named subject of its attestation")
+                rank = 4
+            if rank > priority:
+                reason, priority = why, rank
+        except (KeyError, TypeError, ValueError):
+            continue
+    return reason
+
+
+def verify(args) -> int:
+    if not (REPO.fullmatch(args.repo) and SHA.fullmatch(args.commit)
+            and DECIMAL.fullmatch(args.run_id) and DECIMAL.fullmatch(args.run_attempt)):
+        raise ValueError("expected OWNER/NAME, positive run id and attempt, and a full commit")
+    entries = files(args.setdir)
+    packages = [path for name, path in entries.items() if PACKAGE_FILE.fullmatch(name)]
+    if not packages or set(entries) - {"set.json", *(path.name for path in packages)}:
+        raise ValueError("expected only package archives and the manifest")
+    bad = False
+    for path in packages:
+        sha = digest(path)
+        command = ["gh", "attestation", "verify", str(path.absolute()), "--repo", args.repo,
+                   "--signer-workflow", f"{args.repo}/.github/workflows/build.yml",
+                   "--source-ref", "refs/heads/main", "--source-digest", args.commit,
+                   "--deny-self-hosted-runners", "--format", "json"]
+        try:
+            result = json.loads(run_output(command), object_pairs_hook=no_repeated_keys)
+        except (subprocess.CalledProcessError, ValueError):
+            result = None
+        reason = attestation_reason(result, path.name, sha, args.repo, args.run_id,
+                                    int(args.run_attempt), args.commit)
+        if reason:
+            print(reason, file=sys.stderr)
+            bad = True
+    return 7 if bad else 0
+
+
+def pkginfo(path: Path, package: Package) -> dict[str, list[str]]:
+    archive = str(path.absolute())
+    listing = run_output(["bsdtar", "-tvf", archive, ".PKGINFO"]).splitlines()
+    if len(listing) != 1 or not listing[0].startswith(b"-"):
+        raise ValueError(f"{path.name}: expected one regular .PKGINFO entry")
+    raw = run_output(["bsdtar", "-xOf", archive, ".PKGINFO"])
+    if any(byte < 32 and byte not in (9, 10) or byte == 127 for byte in raw):
+        raise ValueError(f"{path.name}: control character in .PKGINFO")
+    fields = defaultdict(list)
+    for line in raw.decode("utf-8").split("\n"):
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition(" = ")
+        if not sep or key not in PKGINFO_FIELDS:
+            raise ValueError(f"{path.name}: unexpected .PKGINFO field")
+        fields[key].append(value)
+    for key, expected in (("pkgname", package.name), ("pkgver", package.version),
+                          ("arch", package.arch)):
+        if fields[key] != [expected]:
+            raise ValueError(f"{path.name}: .PKGINFO {key} must be {expected}")
+    # These scalar fields are written exactly once when defined.
+    if any(len(fields[k]) > 1 for k in
+           ("pkgbase", "pkgdesc", "url", "builddate", "packager", "size")):
+        raise ValueError(f"{path.name}: duplicate scalar field in .PKGINFO")
+    return fields
+
+
+def check_packages(directory: Path, manifest: Manifest, entries: dict[str, Path],
+                   copy_to: Path | None = None) -> dict[str, dict[str, list[str]]]:
+    expected = {p.file for p in manifest.packages} | {"set.json"}
+    if set(entries) != expected:
+        raise ValueError(f"package files: missing {sorted(expected - entries.keys())!r}; "
+                         f"unexpected {sorted(entries.keys() - expected)!r}")
+    info = {}
+    for p in manifest.packages:
+        path = directory / p.file
+        if copy_to is not None:
+            path = Path(shutil.copyfile(path, copy_to / p.file))
+        if digest(path) != p.sha256:
+            raise ValueError(f"{p.file}: sha256 differs from set.json")
+        info[p.name] = pkginfo(path, p)
+    return info
+
+
+def rule(function: str, *args: str) -> str:
+    return run_output(["bash", "-c", 'source "$1"; shift; "$@"', "rules",
+                       str(ROOT / "lib/rules.sh"), function, *args]).decode().strip()
+
+
+def request_sources(inputs: dict) -> Sources:
+    kwin, pf = "archledger/kwin", "archledger/plasma-fusion"
+    recipes = inputs.get("recipes_commit") or text(ROOT / "recipes.ref").strip()
+    src = Sources(Source(kwin, inputs["kwin_commit"], inputs["kwin_tag"]),
+                  Source(pf, inputs["pf_commit"], inputs.get("pf_tag") or None),
+                  Source(pf, recipes, None))
+    for source in (src.kwin, src.plasma_fusion, src.recipes):
+        if not SHA.fullmatch(source.commit):
+            raise ValueError("source commits must be full lowercase SHA-1s")
+    return src
+
+
+def check(args) -> int:
+    entries = files(args.setdir)
+    manifest = load(text(args.setdir / "set.json"))
+    inputs = json.loads(text(args.inputs), object_pairs_hook=no_repeated_keys)
+    if not isinstance(inputs, dict):
+        raise ValueError("inputs must be a JSON object")
+    if str(manifest.set) != args.set:
+        raise ValueError("set number differs from the request")
+    for key in ("kind", "target", "signing"):
+        if getattr(manifest, key) != inputs[key]:
+            raise ValueError(f"{key} differs from the request")
+    expected_sources = request_sources(inputs)
+    if manifest.sources != expected_sources:
+        raise ValueError("source commits, repositories or tags differ from the request")
+
+    names, pf = static_names_and_version(text(args.pf_pkgbuild_text))
+    if set(names) != set(SET_NAMES) - {"kwin-fusion", "plasma-fusion-full"}:
+        raise ValueError("pkgname in the PKGBUILD is not the seven Plasma Fusion packages")
+    if expected_sources.plasma_fusion.tag not in (None, f"v{pf}"):
+        raise ValueError("pf_tag differs from the static PKGBUILD version")
+    kwin_tag = expected_sources.kwin.tag
+    if not isinstance(kwin_tag, str):
+        raise ValueError("kwin_tag is required")
+    kwin = rule("pf_pkgver_of_tag", kwin_tag)
+    info = check_packages(args.setdir, manifest, entries)
+    for p in manifest.packages:
+        want_version = f"{kwin if p.name == 'kwin-fusion' else pf}-{manifest.set}"
+        if p.version != want_version:
+            raise ValueError(f"{p.file}: pkgver differs from expected {want_version}")
+        source = (expected_sources.kwin if p.name == "kwin-fusion"
+                  else expected_sources.recipes if p.name == "plasma-fusion-full"
+                  else expected_sources.plasma_fusion)
+        for key, expected in (("source", f"{source.repo}@{source.commit}"),
+                              ("recipes", expected_sources.recipes.commit),
+                              ("set", args.set)):
+            prefix = f"{key}="
+            values = [v for v in info[p.name]["xdata"] if v.startswith(prefix)]
+            if values != [prefix + expected]:
+                raise ValueError(f"{p.file}: .PKGINFO xdata must record {prefix}{expected}")
+
+    pins = manifest.pins
+    low, high = pins["bounds"]
+    if rule("pf_bounds", pins["plasma"]).split() != [low, high]:
+        raise ValueError("pins.bounds differ from the Plasma series rules")
+    deps = [f"{p.name}={p.version}" for p in manifest.packages if p.name != "plasma-fusion-full"]
+    for name in pins["plasma_held_depends"]:
+        deps.extend(rule("pf_bound_words", name, pins["epoch"].get(name, ""), low, high).split())
+    conflicts = [rule("pf_conflict_word", name, pins["epoch"].get(name, ""), high)
+                 for name in pins["plasma_held_conflicts"]]
+    for field, expected in (("depend", deps), ("conflict", conflicts)):
+        if Counter(info["plasma-fusion-full"][field]) != Counter(expected):
+            raise ValueError(f"plasma-fusion-full: .PKGINFO {field} pins differ from the set")
+    return 0
+
+
+def prepare_sign(args) -> int:
+    entries = files(args.setdir)
+    data = regular(args.setdir / "set.json").read_bytes()
+    manifest = load(data.decode())
+    if manifest.signing != args.signing:
+        raise ValueError("signing mode differs from set.json")
+    if args.db != DB_LIVE and (manifest.kind != "candidate"
+                               or args.db != candidate_db(manifest.target)):
+        raise ValueError("database does not match the candidate target")
+    check_packages(args.setdir, manifest, entries, copy_to=args.stage)
+    (args.stage / "set.json").write_bytes(data)
+    print(manifest.set)
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(required=True)
+
+    provenance = commands.add_parser("verify-provenance")
+    for name in ("repo", "run-id", "run-attempt", "commit"):
+        provenance.add_argument(f"--{name}", required=True)
+    provenance.add_argument("setdir", type=Path)
+    provenance.set_defaults(action=verify, error_code=7)
+
+    check_set = commands.add_parser("check-set")
+    check_set.add_argument("--inputs", type=Path, required=True)
+    check_set.add_argument("--pf-pkgbuild-text", type=Path, required=True)
+    check_set.add_argument("--set", required=True)
+    check_set.add_argument("setdir", type=Path)
+    check_set.set_defaults(action=check, error_code=2)
+
+    sign = commands.add_parser("prepare-sign")
+    sign.add_argument("db")
+    sign.add_argument("signing")
+    sign.add_argument("setdir", type=Path)
+    sign.add_argument("stage", type=Path)
+    sign.set_defaults(action=prepare_sign, error_code=2)
+
+    args = parser.parse_args()
+    try:
+        return args.action(args)
+    except subprocess.CalledProcessError as error:
+        reason = f"{error.cmd[0]} could not read the package or apply the rules"
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        reason = str(error)
+    # Metadata and remote error text cannot start a GitHub workflow command.
+    print(f"{parser.prog}: {' '.join(reason.splitlines())}", file=sys.stderr)
+    return args.error_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
