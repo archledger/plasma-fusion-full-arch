@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Licensing of the files that cannot carry a header. A header in a file itself takes precedence.
+# As in archledger/plasma-fusion: code GPL-2.0-or-later, metadata and plain data CC0-1.0.
+version = 1
+SPDX-PackageName = "plasma-fusion-full-arch"
+SPDX-PackageSupplier = "Wisbendji Fimerlus <archledger236@gmail.com>"
+
+# The pins (one value per file) and the test fixtures (JSON has no comment syntax)
+[[annotations]]
+path = ["recipes.ref", "image.ref", "keys/never-sign.fpr", "tests/fixtures/**/*.json"]
+SPDX-FileCopyrightText = "2026 Wisbendji Fimerlus <archledger236@gmail.com>"
+SPDX-License-Identifier = "CC0-1.0"

@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: CC0-1.0
+#
+# Python style check: `ruff check` from the top directory, run by the lint job of
+# .github/workflows/checks.yml. The rules are archledger/plasma-fusion's (pyflakes and
+# pycodestyle's E4, E7 and E9), with lines of at most 100 characters.
+
+line-length = 100
+
+[lint]
+select = ["E4", "E7", "E9", "E501", "F"]

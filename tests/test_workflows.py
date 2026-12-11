@@ -1,0 +1,409 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The workflows' security rules and this repository's pins, read with PyYAML.
+
+Run from the top directory: python -m unittest discover -s tests -v
+
+Each job test prints the jobs it examined. A job test fails when EXPECTED_JOBS names a job of
+its kind (KINDS) that it did not examine, so it cannot pass vacuously once that job exists.
+CheckSelfTest feeds the checks synthetic workflows to show that each one catches what it is for.
+"""
+
+import re
+import sys
+import unittest
+from pathlib import Path
+from typing import NamedTuple
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_DIR = ROOT / ".github" / "workflows"
+
+# The jobs that must exist, by workflow file. Empty until the workflows that publish arrive:
+# build.yml gains build, then publish-throwaway, publish-repo and report; watch.yml gains check,
+# dispatch, promote and report.
+EXPECTED_JOBS: dict[str, tuple[str, ...]] = {}
+
+# The kind of each job named above, by job name, for the job tests' non-vacuity rule.
+KINDS: dict[str, frozenset[str]] = {
+    # Builds source: no secret, no environment.
+    "source-building": frozenset({"build"}),
+    # Runs in the environment repo-signing.
+    "signing": frozenset({"publish-throwaway", "publish-repo", "promote"}),
+    # Names the repository key's secret.
+    "secret": frozenset({"publish-repo", "promote"}),
+    # Holds contents: write.
+    "publishing": frozenset({"publish-throwaway", "publish-repo", "promote"}),
+}
+
+ENVIRONMENT = "repo-signing"
+SIGNING_SECRET = "ARCH_REPO_SIGNING_KEY"
+PUBLISH_CONCURRENCY = {"group": "arch-repo-publish", "cancel-in-progress": False}
+BUILD_PERMISSIONS = {"contents": "read", "id-token": "write", "attestations": "write"}
+# The check names the main branch's ruleset requires (tests, DCO and attribution) and lint.
+CHECK_NAMES = {"checks.yml": {"tests", "lint"}, "commits.yml": {"DCO and attribution"}}
+
+PINNED = re.compile(r"[^@\s]+@[0-9a-f]{40}")
+USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)[ \t]*(#.*)?$", re.MULTILINE)
+VERSION_COMMENT = re.compile(r"#\s*v\d+(\.\d+)*\s*$")
+SECRET_REF = re.compile(r"\bsecrets(?:\.([A-Za-z_][A-Za-z0-9_]*)|\s*\[)")
+RECIPE_RUN = re.compile(r"\b(makepkg|podman)\b|\b(build-set|stamp|pins)\.sh\b")
+CLONE_RUN = re.compile(r"\bgit\s+clone\b|\bgh\s+repo\s+clone\b")
+THIS_REPOSITORY = "${{ github.repository }}"
+
+
+class Workflow(NamedTuple):
+    name: str
+    doc: dict
+    text: str
+
+
+def parse(name: str, text: str) -> Workflow:
+    return Workflow(name, yaml.safe_load(text) or {}, text)
+
+
+def load_workflows(directory: Path = WORKFLOW_DIR) -> list[Workflow]:
+    paths = sorted(p for p in directory.glob("*") if p.suffix in (".yml", ".yaml"))
+    return [parse(p.name, p.read_text(encoding="utf-8")) for p in paths]
+
+
+def jobs(workflows):
+    for wf in workflows:
+        for job_id, job in (wf.doc.get("jobs") or {}).items():
+            yield wf, job_id, job or {}
+
+
+def strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            yield from strings(key)
+            yield from strings(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from strings(value)
+
+
+def secret_names(node) -> set[str]:
+    names = {m.group(1) or "secrets[...]" for s in strings(node) for m in SECRET_REF.finditer(s)}
+    if isinstance(node, dict) and node.get("secrets") == "inherit":
+        names.add("secrets: inherit")
+    return names
+
+
+def environment_name(job: dict):
+    env = job.get("environment")
+    return env.get("name") if isinstance(env, dict) else env
+
+
+def contents_write(wf: Workflow, job: dict) -> bool:
+    perms = job.get("permissions", wf.doc.get("permissions"))
+    return perms == "write-all" or (isinstance(perms, dict) and perms.get("contents") == "write")
+
+
+def unexamined(kind, examined, expected) -> list[str]:
+    """The jobs EXPECTED_JOBS names of KIND (every job for None) that a check did not examine."""
+    names = KINDS[kind] if kind else None
+    want = {(wf, j) for wf, js in expected.items() for j in js if names is None or j in names}
+    what = f"a {kind} job" if kind else "a job"
+    return [f"{wf}: {j} is expected as {what} but was not examined"
+            for wf, j in sorted(want - examined)]
+
+
+def check_expected_jobs(workflows, expected):
+    found = {(wf.name, job_id) for wf, job_id, _ in jobs(workflows)}
+    want = {(wf, j) for wf, js in expected.items() for j in js}
+    return found & want, [f"{wf}: job {j} is missing" for wf, j in sorted(want - found)]
+
+
+def check_pinned(workflows, expected):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        examined.add((wf.name, job_id))
+        refs = [job["uses"]] if "uses" in job else []
+        refs += [step["uses"] for step in job.get("steps") or [] if "uses" in step]
+        for ref in refs:
+            if not PINNED.fullmatch(ref):
+                problems.append(f"{wf.name}: {job_id}: {ref} is not pinned by a full commit SHA")
+    for wf in workflows:
+        for m in USES_LINE.finditer(wf.text):
+            if not VERSION_COMMENT.search(m.group(2) or ""):
+                problems.append(f"{wf.name}: {m.group(1)} has no version comment (# vX.Y.Z)")
+    return examined, problems + unexamined(None, examined, expected)
+
+
+def check_top_level_permissions(workflows, expected):
+    examined, problems = set(), []
+    for wf in workflows:
+        examined.add((wf.name, "*"))
+        perms = wf.doc.get("permissions")
+        read_only = perms == "read-all" or (
+            isinstance(perms, dict) and all(v in ("read", "none") for v in perms.values()))
+        if not read_only:
+            problems.append(f"{wf.name}: top-level permissions {perms!r} are not read-only")
+    names = {wf for wf, _ in examined}
+    problems += [f"{wf} is expected but was not examined" for wf in sorted(set(expected) - names)]
+    return examined, problems
+
+
+def check_signing_secret(workflows, expected):
+    examined, problems = set(), []
+    for wf in workflows:
+        outside = {k: v for k, v in wf.doc.items() if k != "jobs"}
+        for name in sorted(secret_names(outside) - {"GITHUB_TOKEN"}):
+            problems.append(f"{wf.name}: secret {name} is named outside a job")
+    for wf, job_id, job in jobs(workflows):
+        names = secret_names(job)
+        for name in sorted(names - {SIGNING_SECRET, "GITHUB_TOKEN"}):
+            problems.append(f"{wf.name}: {job_id}: names secret {name}")
+        if SIGNING_SECRET in names:
+            examined.add((wf.name, job_id))
+            if environment_name(job) != ENVIRONMENT:
+                problems.append(f"{wf.name}: {job_id}: names {SIGNING_SECRET} "
+                                f"outside {ENVIRONMENT}")
+    return examined, problems + unexamined("secret", examined, expected)
+
+
+def check_source_building(workflows, expected):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if job_id not in KINDS["source-building"]:
+            continue
+        examined.add((wf.name, job_id))
+        if secret_names(job):
+            problems.append(f"{wf.name}: {job_id}: names secrets {sorted(secret_names(job))}")
+        if "environment" in job:
+            problems.append(f"{wf.name}: {job_id}: has an environment")
+        if job.get("permissions") != BUILD_PERMISSIONS:
+            problems.append(f"{wf.name}: {job_id}: permissions {job.get('permissions')!r}")
+    return examined, problems + unexamined("source-building", examined, expected)
+
+
+def check_signing_jobs(workflows, expected):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if environment_name(job) != ENVIRONMENT:
+            continue
+        examined.add((wf.name, job_id))
+        for step in job.get("steps") or []:
+            run = step.get("run") or ""
+            if RECIPE_RUN.search(run):
+                problems.append(f"{wf.name}: {job_id}: runs {RECIPE_RUN.search(run).group(0)}")
+            if CLONE_RUN.search(run):
+                problems.append(f"{wf.name}: {job_id}: clones a repository")
+            if str(step.get("uses", "")).startswith("actions/checkout@"):
+                repo = (step.get("with") or {}).get("repository", THIS_REPOSITORY)
+                if repo != THIS_REPOSITORY:
+                    problems.append(f"{wf.name}: {job_id}: checks out {repo}")
+    return examined, problems + unexamined("signing", examined, expected)
+
+
+def check_publishing_concurrency(workflows, expected):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if not contents_write(wf, job):
+            continue
+        examined.add((wf.name, job_id))
+        if job.get("concurrency") != PUBLISH_CONCURRENCY:
+            problems.append(f"{wf.name}: {job_id}: concurrency {job.get('concurrency')!r}")
+    return examined, problems + unexamined("publishing", examined, expected)
+
+
+def check_publishing_environment(workflows, expected):
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if not contents_write(wf, job):
+            continue
+        examined.add((wf.name, job_id))
+        if environment_name(job) != ENVIRONMENT:
+            problems.append(f"{wf.name}: {job_id}: environment {environment_name(job)!r}")
+    return examined, problems + unexamined("publishing", examined, expected)
+
+
+def show(test: str, examined) -> None:
+    names = ", ".join(wf if job == "*" else f"{wf}:{job}" for wf, job in sorted(examined))
+    names = names or "none"
+    print(f"\n  {test} examined: {names}", file=sys.stderr, flush=True)
+
+
+class WorkflowTest(unittest.TestCase):
+    def run_check(self, check):
+        examined, problems = check(load_workflows(), EXPECTED_JOBS)
+        show(self._testMethodName, examined)
+        self.assertEqual(problems, [])
+
+    def test_expected_jobs_exist(self):
+        self.run_check(check_expected_jobs)
+
+    def test_actions_pinned_by_full_sha(self):
+        self.run_check(check_pinned)
+
+    def test_top_level_permissions_read_only(self):
+        self.run_check(check_top_level_permissions)
+
+    def test_signing_secret_only_in_signing_environment(self):
+        self.run_check(check_signing_secret)
+
+    def test_source_building_jobs_have_no_secret_or_environment(self):
+        self.run_check(check_source_building)
+
+    def test_signing_jobs_do_not_check_out_or_run_recipes(self):
+        self.run_check(check_signing_jobs)
+
+    def test_publishing_jobs_share_concurrency(self):
+        self.run_check(check_publishing_concurrency)
+
+    def test_publishing_jobs_run_in_the_main_only_environment(self):
+        # The environment's branch policy (main only) is a repository setting the workflow
+        # cannot show; it was read back when the environment was made.
+        self.run_check(check_publishing_environment)
+
+    def test_check_names_run_on_every_pull_request(self):
+        found = {wf.name: wf.doc for wf in load_workflows()}
+        for file, names in CHECK_NAMES.items():
+            self.assertIn(file, found)
+            doc = found[file]
+            checks = {job.get("name", job_id) for job_id, job in doc.get("jobs", {}).items()}
+            self.assertLessEqual(names, checks, file)
+            on = doc.get("on", doc.get(True)) or {}
+            on = {on: None} if isinstance(on, str) else on
+            on = dict.fromkeys(on) if isinstance(on, list) else on
+            self.assertIn("pull_request", on, file)
+            filters = set(on["pull_request"] or {})
+            self.assertEqual(filters & {"paths", "paths-ignore", "branches", "branches-ignore",
+                                        "types"}, set(), file)
+
+
+class PinTest(unittest.TestCase):
+    def read(self, name: str) -> str:
+        path = ROOT / name
+        self.assertTrue(path.is_file(), f"{name} is missing")
+        return path.read_text(encoding="utf-8")
+
+    def test_recipes_ref_is_a_full_sha(self):
+        self.assertRegex(self.read("recipes.ref"), r"\A[0-9a-f]{40}\n?\Z")
+
+    def test_image_ref_is_a_digest(self):
+        self.assertRegex(self.read("image.ref"),
+                         r"\Adocker\.io/library/archlinux@sha256:[0-9a-f]{64}\n?\Z")
+
+    def test_never_sign_names_the_release_key(self):
+        self.assertEqual(self.read("keys/never-sign.fpr").split(),
+                         ["F35053398E3C80FE20891B82C10B8492BD7F30C6"])
+
+
+# A workflow that passes every check, and changes that each break one rule. SHA stands for a
+# full commit SHA.
+SHA = "0123456789abcdef0123456789abcdef01234567"
+GOOD = f"""\
+name: build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@{SHA} # v7.0.1
+      - run: bin/build-set.sh
+      - uses: actions/attest-build-provenance@{SHA} # v4.2.2
+  publish-repo:
+    needs: [build]
+    runs-on: ubuntu-24.04
+    environment: repo-signing
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@{SHA} # v7.0.1
+      - env:
+          KEY: ${{{{ secrets.ARCH_REPO_SIGNING_KEY }}}}
+          GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+        run: bin/sign-set.sh --key-env KEY
+"""
+EXPECTED = {"build.yml": ("build", "publish-repo")}
+CHECKS = {
+    "expected": check_expected_jobs,
+    "pinned": check_pinned,
+    "top-level": check_top_level_permissions,
+    "secret": check_signing_secret,
+    "source-building": check_source_building,
+    "signing": check_signing_jobs,
+    "concurrency": check_publishing_concurrency,
+    "environment": check_publishing_environment,
+}
+# (what changes, text replaced, replacement, the checks that must now fail)
+BREAKS = [
+    ("an action by tag", f"provenance@{SHA}", "provenance@v4", {"pinned"}),
+    ("no version comment", f"provenance@{SHA} # v4.2.2", f"provenance@{SHA}", {"pinned"}),
+    ("a writable top-level token", "  contents: read\njobs:", "  contents: write\njobs:",
+     {"top-level"}),
+    ("another secret", "secrets.GITHUB_TOKEN", "secrets.OTHER_TOKEN", {"secret"}),
+    ("a secret in the build job", "      - run: bin/build-set.sh",
+     "      - run: bin/build-set.sh\n        env:\n          T: ${{ secrets.GITHUB_TOKEN }}",
+     {"source-building"}),
+    ("an environment on the build job", "  build:\n    runs-on: ubuntu-24.04\n",
+     "  build:\n    runs-on: ubuntu-24.04\n    environment: other\n", {"source-building"}),
+    ("wider build permissions", "      id-token: write\n",
+     "      id-token: write\n      packages: write\n", {"source-building"}),
+    ("a recipe in the signing job", "run: bin/sign-set.sh", "run: makepkg; bin/sign-set.sh",
+     {"signing"}),
+    ("another repository checked out for signing",
+     f"      - uses: actions/checkout@{SHA} # v7.0.1\n      - env:",
+     f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n"
+     "          repository: archledger/plasma-fusion\n      - env:", {"signing"}),
+    ("a cancellable publication", "cancel-in-progress: false", "cancel-in-progress: true",
+     {"concurrency"}),
+    # The non-vacuity rule: each expected job that loses its kind is reported as not examined.
+    ("the publish job outside the environment", "    environment: repo-signing\n", "",
+     {"secret", "signing", "environment"}),
+    ("the publish job no longer publishing", "      contents: write\n", "      contents: read\n",
+     {"concurrency", "environment"}),
+    ("the publish job without the secret", "secrets.ARCH_REPO_SIGNING_KEY", "github.run_id",
+     {"secret"}),
+    ("the build job renamed", "  build:\n", "  compile:\n",
+     {"expected", "pinned", "source-building"}),
+]
+
+
+class CheckSelfTest(unittest.TestCase):
+    def problems(self, text: str, expected=EXPECTED) -> dict[str, list[str]]:
+        workflows = [parse("build.yml", text)]
+        return {name: check(workflows, expected)[1] for name, check in CHECKS.items()}
+
+    def test_good_workflow_passes_every_check(self):
+        self.assertEqual({k: v for k, v in self.problems(GOOD).items() if v}, {})
+
+    def test_each_break_fails_its_checks(self):
+        for what, old, new, failing in BREAKS:
+            with self.subTest(what):
+                self.assertEqual(GOOD.count(old), 1, old)
+                found = self.problems(GOOD.replace(old, new))
+                self.assertEqual({k for k, v in found.items() if v}, failing, found)
+
+    def test_unexamined_jobs_are_named(self):
+        found = self.problems(GOOD.replace("      contents: write\n", "      contents: read\n"))
+        self.assertEqual(found["environment"],
+                         ["build.yml: publish-repo is expected as a publishing job "
+                          "but was not examined"])
+
+    def test_expected_workflow_that_is_missing_fails(self):
+        found = self.problems(GOOD, {"watch.yml": ("check",)})
+        self.assertEqual({k for k, v in found.items() if v}, {"expected", "pinned", "top-level"})
+
+    def test_no_job_examined_passes_while_none_is_expected(self):
+        found = self.problems("name: x\npermissions:\n  contents: read\n", {})
+        self.assertEqual({k: v for k, v in found.items() if v}, {})
+
+
+if __name__ == "__main__":
+    unittest.main()
