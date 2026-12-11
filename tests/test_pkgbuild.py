@@ -71,6 +71,16 @@ BEFORE_LOOKALIKE = tuple(f"pkgname=(a)\n{c}# ; if false; then\npkgver=9\nfi\n"
 AFTER_LOOKALIKE = tuple(f"{PLAIN}{c}# ; pkgver=2\n" for c in NOT_BLANKS)
 # bash's source drops a NUL byte, so pkg<NUL>ver=2 sets pkgver=2.
 NUL_AFTER = PLAIN + "pkg\x00ver=2\n"
+# After the assignments, bash sets pkgver=2 in each of these: a "#" line that closes a string or
+# continues a command is not a comment, and a backslash-newline can split the name. (text, the
+# line the refusal names: the line where the comment or the continuation starts)
+SET_AFTER = (
+    (PLAIN + 'x="\n#"; pkgver=2\n', 5),
+    (PLAIN + "x='\n#'; pkgver=2\n", 5),
+    (PLAIN + "echo x\\\n#; pkgver=2\n", 4),
+    (PLAIN + "pkg\\\nver=2\n", 4),
+    (PLAIN + "p\\\nkgver=2\n", 4),
+)
 
 
 class StaticPkgbuildTest(unittest.TestCase):
@@ -145,7 +155,25 @@ class StaticPkgbuildTest(unittest.TestCase):
                     static_names_and_version(after)
                 self.assertIn("line 4: pkgver outside", str(cm.exception))
         # Spaces and tabs are blanks, before a comment and on a line of their own.
-        self.assertEqual(static_names_and_version(" \t\n \t# c\n" + PLAIN + "\t# pkgver=2\n"),
+        self.assertEqual(static_names_and_version(" \t\n \t# c\n" + PLAIN + "\t# c\n"),
+                         (["a", "b", "c"], "1.2.3"))
+        # After the assignments, even a real comment may not name pkgver (fix round 5).
+        with self.assertRaises(PkgbuildError):
+            static_names_and_version(PLAIN + "\t# pkgver=2\n")
+
+    def test_after_the_assignments_comments_and_continuations_do_not_hide_a_mention(self):
+        for text, line in SET_AFTER:
+            with self.subTest(text=text):
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(text)
+                self.assertIn(f"line {line}: pkgver ", str(cm.exception))
+        # A comment after them may still use a reference, and one before them (which the
+        # allowlist keeps a real comment) may name either: bash does not continue a comment that
+        # ends in a backslash, so the pkgver= after it is the assignment.
+        text = "pkgname=(a)\n# names pkgver, \\\npkgver=1\n# uses $pkgver and ${pkgname}\n"
+        self.assertEqual(static_names_and_version(text), (["a"], "1"))
+        # A continuation that does not form a name changes nothing.
+        self.assertEqual(static_names_and_version(PLAIN + "echo a \\\n  b\n"),
                          (["a", "b", "c"], "1.2.3"))
 
     def test_refuses_a_nul_byte(self):

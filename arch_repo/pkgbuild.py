@@ -5,9 +5,13 @@
 The publish job holds the signing key, so it never runs a recipe (makepkg sources a PKGBUILD as
 bash). It reads only the plain forms: one top-level pkgname=(…) of plain words, possibly over
 several lines, and one top-level pkgver=VERSION. A $, a backquote, a quote or a subshell in
-either value is refused. So is any other line that names pkgname or pkgver, other than a plain
-$name or ${name} reference or a whole-line comment: a second or indented assignment, +=,
-declare, printf -v, eval, a pkgver() function, or an expansion such as ${pkgname[9]:=x}.
+either value is refused. So is any other line that names pkgname or pkgver other than as a plain
+$name or ${name} reference: a second or indented assignment, +=, declare, printf -v, eval, a
+pkgver() function, or an expansion such as ${pkgname[9]:=x}. A whole-line comment is exempt
+only before the later of the two assignments, where the allowlist below keeps it a real comment.
+After it, any plainly written mention is refused, comments included, since a "#" line there can
+close a string or continue a command; and the text is also read with every backslash-newline
+removed, so a name split over a continuation (pkg\\<newline>ver=2) is found too.
 
 To bash, only a space and a tab are blanks. A line that starts with any other character Python
 calls whitespace (\\x0c, \\r, \\xa0, …) is a command to bash, not a comment, and is read as one
@@ -25,10 +29,11 @@ opened a function, a compound command, a continuation, a heredoc or a multi-line
 the assignment sets nothing at the top level. The reader refuses rather than models bash, and
 a recipe that puts pkgname and pkgver first, as Plasma Fusion's do, passes.
 
-The limit is after the assignments. bash can still set either name at run time, for example
-with `declare pkg''ver=2` or `unset pkg\\ver`, which spell the name in a way no reading of the
-text finds. The publish job's check-set.sh is the backstop: it compares this answer with the
-name and version in every built package's .PKGINFO, so a PKGBUILD read wrongly refuses the set.
+The limit is after the assignments. bash can still set either name through a spelling it builds
+at run time, which no reading of the text finds: quote removal in a name (`declare
+pkg''ver=2`, `unset pkg\\ver`), eval, or an expanded name. The publish job's check-set.sh is the
+backstop: it compares this answer with the name and version in every built package's .PKGINFO,
+so a PKGBUILD read wrongly refuses the set.
 """
 
 import re
@@ -55,16 +60,22 @@ class PkgbuildError(ValueError):
     """A PKGBUILD whose names or version cannot be read without running it."""
 
 
+def _reference(m: re.Match) -> bool:
+    """Whether a mention is a plain $name or ${name} reference, which changes nothing."""
+    before, _, after = m.groups()
+    return before == "$" or (before == "${" and after == "}")
+
+
 def _assignments(lines: list[str]) -> dict[str, int]:
     """The line index of the one top-level assignment of pkgname and of pkgver."""
     found: dict[str, int] = {}
     for i, line in enumerate(lines):
         if _COMMENT.match(line):
-            continue
+            continue  # _check_joined reads comments after the assignments
         for m in _MENTION.finditer(line):
-            before, word, after = m.groups()
-            if before == "$" or (before == "${" and after):
-                continue  # $pkgver or ${pkgver}: a reference, which changes nothing
+            if _reference(m):
+                continue
+            word = m.group(2)
             if m.start() != 0 or not line.startswith(word + "="):
                 raise PkgbuildError(f"line {i + 1}: {word} outside a plain top-level {word}=")
             if word in found:
@@ -73,7 +84,46 @@ def _assignments(lines: list[str]) -> dict[str, int]:
     for word in ("pkgname", "pkgver"):
         if word not in found:
             raise PkgbuildError(f"no top-level {word}=")
+    _check_joined(lines, found)
     return found
+
+
+def _joined(lines: list[str]) -> list[tuple[int, str]]:
+    """The lines with every backslash-newline removed, each with the index of its first line."""
+    joined, start, parts = [], 0, []
+    for i, line in enumerate(lines):
+        if not parts:
+            start = i
+        if line.endswith("\\") and i + 1 < len(lines):
+            parts.append(line[:-1])
+            continue
+        joined.append((start, "".join(parts) + line))
+        parts = []
+    return joined
+
+
+def _check_joined(lines: list[str], found: dict[str, int]) -> None:
+    """Refuse a mention hidden by a comment after the assignments or split by a continuation.
+
+    A comment is exempt only before the later assignment, where the allowlist keeps it a real
+    comment. After it, a "#" line can close a string or continue a command, so any mention but a
+    reference is refused there, comments included. The text is read with every backslash-newline
+    removed, which can only add mentions (pkg\\<newline>ver=2 is pkgver=2 to bash), and a mention
+    is reported against the line where its continuation starts.
+    """
+    last = max(found.values())
+    for start, line in _joined(lines):
+        if start < last and _COMMENT.match(line):
+            continue
+        for m in _MENTION.finditer(line):
+            if _reference(m):
+                continue
+            word = m.group(2)
+            if m.start() == 0 and line.startswith(word + "=") and found[word] == start:
+                continue  # the top-level assignment itself
+            raise PkgbuildError(f"line {start + 1}: {word} named outside its top-level {word}=, "
+                                "reading a comment after the assignments as code and joining "
+                                "backslash-newlines")
 
 
 def _plain(line: str) -> bool:
