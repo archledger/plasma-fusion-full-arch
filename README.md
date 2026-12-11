@@ -10,9 +10,8 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. The build workflow builds, attests and retains a set as an artifact.
-The candidate publishing scripts have local tests. The publisher and watch jobs are pending,
-nothing is published yet, and the repository key does not exist.
+Status: being set up. The build workflow builds, attests and verifies each set, then signs and
+publishes candidates. The first hosted trial, repository key and live publication are pending.
 
 ## Why a separate repository
 
@@ -134,16 +133,21 @@ built in the `build` job, so it never runs where the token is.
 
 ## Provenance and signing
 
-The provenance gate verifies that each package's SHA-256 was attested by the pinned build
-workflow, in the expected run and from the expected commit on `main`. Provenance cannot catch a
-compromised package inside Arch's own repositories, which would affect Arch's own builds the same
-way.
+The read-only `verify-set` job downloads the artifact by the ID returned by `build`. It verifies
+that each package's SHA-256 was attested by the pinned build workflow, in the expected run and
+from the expected commit on `main`. Provenance cannot catch a compromised package inside Arch's
+own repositories, which would affect Arch's own builds the same way.
 
-Before signing, `check-set.sh` compares the requested sources and versions with `set.json`, the
-static Plasma Fusion PKGBUILD text and each package's `.PKGINFO`. It also checks the metapackage's
-exact package pins and Plasma holds. `sign-set.sh` checks the digests again and signs all nine
-packages and both pacman databases in a temporary keyring. A trial key can sign only a candidate;
-its public key is published with the set and its fingerprint is printed in the signing log.
+`check-set.sh` compares the requested sources and versions with `set.json`, the static Plasma
+Fusion PKGBUILD text and each package's `.PKGINFO`. It checks the metapackage's exact package
+pins and Plasma holds. The verifier also checks both owner-signed tags for a rebuild.
+
+On success, the publisher downloads the same immutable artifact ID from the same run. The
+`repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package
+digests again and signs the packages and database files in a temporary keyring. A trial key
+can sign only a candidate; its public key is published with the set, and its fingerprint
+appears in the signing log and job summary. Rebuilds stop after verification until live
+publication is wired up.
 
 ## When something fails
 
@@ -167,8 +171,8 @@ rotation and revocation are written here when it is made.
 - `image.ref`: the Arch container image builds start from, by digest. To move it, pull
   `docker.io/library/archlinux:latest`, write `docker.io/library/archlinux@` followed by
   `podman image inspect --format '{{.Digest}}' docker.io/library/archlinux:latest` into it, and
-  open a pull request. An image too old for Arch's current keyring fails the build; this bump is
-  the fix.
+  update the matching verification and publisher container pins in `build.yml`, and open a
+  pull request. An image too old for Arch's current keyring fails the build; this bump is the fix.
 - `keys/never-sign.fpr`: fingerprints that must never sign here, the owner's release key first.
 - `keys/release-signing-key.asc`: the public half of the owner's release key, a copy of
   archledger/plasma-fusion's `.github/release-signing-key.asc`. It never signs here: it only

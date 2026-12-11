@@ -11,6 +11,7 @@ CheckSelfTest feeds the checks synthetic workflows to show that each one catches
 
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,9 +24,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 
-# The jobs that must exist, by workflow file. build.yml has build and attest, and gains
-# publish-throwaway, publish-repo and report; watch.yml gains check, dispatch, promote and report.
-EXPECTED_JOBS: dict[str, tuple[str, ...]] = {"build.yml": ("build", "attest")}
+# The jobs that must exist, by workflow file. watch.yml gains check, dispatch, promote and report.
+EXPECTED_JOBS: dict[str, tuple[str, ...]] = {
+    "build.yml": ("build", "attest", "verify-set", "publish-throwaway", "publish-repo", "report"),
+}
 
 # The kind of each job named above, by job name, for the job tests' non-vacuity rule.
 KINDS: dict[str, frozenset[str]] = {
@@ -107,6 +109,13 @@ BUILD_WORKFLOW, BUILD_JOB, ATTEST_JOB = "build.yml", "build", "attest"
 ATTEST = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
 DOWNLOAD = "actions/download-artifact@"
 UPLOAD = "actions/upload-artifact@"
+PUBLISHERS = ("publish-throwaway", "publish-repo")
+VERIFY = "verify-set"
+DOWNLOAD_PIN = DOWNLOAD + "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+UPLOAD_PIN = UPLOAD + "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+SET_OUTPUT = "${{ needs.build.outputs.set }}"
+JOB_TOKEN = "${{ github.token }}"
+SET_DIR = "/tmp/arch-repo-set"
 OUT = "out"  # build-set.sh's output directory on the runner
 SET_RETENTION_DAYS = 90  # the most a public repository allows (pre-flight R7)
 # The guard on a directory the container wrote or an artifact brought: anything but a regular
@@ -758,6 +767,242 @@ class WorkflowTest(unittest.TestCase):
                                         "types"}, set(), file)
 
 
+class PublishWorkflowTest(unittest.TestCase):
+    def setUp(self):
+        self.workflows = load_workflows()
+        self.examined = set()
+        self.addCleanup(lambda: show(self._testMethodName, self.examined))
+
+    def job(self, name):
+        job = find_job(self.workflows, name)
+        self.assertIsNotNone(job, f"{BUILD_WORKFLOW}:{name} is missing")
+        self.examined.add((BUILD_WORKFLOW, name))
+        return job
+
+    def step(self, job, step_id):
+        matches = [step for step in job["steps"] if step.get("id") == step_id]
+        self.assertEqual(len(matches), 1, step_id)
+        return matches[0]
+
+    def assert_order(self, job, *steps):
+        positions = [job["steps"].index(step) for step in steps]
+        self.assertEqual(positions, sorted(set(positions)))
+
+    def assert_required(self, step):
+        self.assertNotIn("if", step, step)
+        self.assertFalse(continues_on_error(step), step)
+
+    def test_publish_gates_require_success_and_a_pinned_main_checkout(self):
+        main = "github.ref == 'refs/heads/main'"
+        conditions = {
+            VERIFY: main,
+            "publish-throwaway": f"{main} && inputs.kind == 'candidate'"
+                                 " && inputs.signing == 'throwaway'",
+            "publish-repo": f"{main} && inputs.signing == 'repo'",
+        }
+        for name in (VERIFY, *PUBLISHERS):
+            with self.subTest(job=name):
+                job = self.job(name)
+                expected = ["build", "attest"] if name == VERIFY else ["build", "attest", VERIFY]
+                self.assertEqual(needs(job), expected)
+                self.assertFalse(continues_on_error(job), job)
+                self.assertEqual(normalised(job.get("if", "")), conditions[name])
+                self.assertEqual(job["container"], (ROOT / "image.ref").read_text().strip())
+                self.assertEqual(job["defaults"]["run"]["shell"], "bash")
+                checkouts = [s for s in job["steps"] if uses(s, "actions/checkout@")]
+                self.assertEqual(len(checkouts), 1)
+                checkout = checkouts[0]
+                self.assertEqual(checkout.get("with"), {
+                    "ref": "${{ github.sha }}", "persist-credentials": False,
+                })
+                self.assert_required(checkout)
+                self.assert_order(job, checkout, self.step(job, "download-set"))
+
+    def test_publish_downloads_only_from_this_run(self):
+        build = self.job("build")
+        upload = self.step(build, "upload-set")
+        self.assertEqual(upload["uses"], UPLOAD_PIN)
+        self.assertEqual(build["outputs"]["artifact-id"],
+                         "${{ steps.upload-set.outputs.artifact-id }}")
+        self.assertEqual(upload["with"]["name"], "set-${{ steps.set.outputs.r }}")
+        self.assertFalse(upload["with"].get("overwrite", False))
+        self.assert_required(upload)
+        for name, upstream in ((VERIFY, "build"), *((p, VERIFY) for p in PUBLISHERS)):
+            with self.subTest(job=name):
+                job = self.job(name)
+                artifact_id = "${{ needs." + upstream + ".outputs.artifact-id }}"
+                self.assertEqual(job["env"]["SET"], SET_OUTPUT)
+                self.assertEqual(job["env"]["ARTIFACT_ID"], artifact_id)
+                self.assertEqual(job["env"]["SET_DIR"], SET_DIR)
+                validate = self.step(job, "validate-set")
+                download = self.step(job, "download-set")
+                self.assertEqual([s for s in job["steps"] if uses(s, DOWNLOAD)], [download])
+                self.assertEqual(download["uses"], DOWNLOAD_PIN)
+                self.assertEqual(download["with"], {
+                    "artifact-ids": artifact_id, "path": SET_DIR, "digest-mismatch": "error",
+                })
+                for step in (validate, download):
+                    self.assert_required(step)
+                self.assert_order(job, validate, download)
+
+    def test_set_and_artifact_id_are_rejected_before_download(self):
+        for name in (VERIFY, *PUBLISHERS):
+            validate = self.step(self.job(name), "validate-set")
+            for number, artifact_id, status in (
+                ("157", "456", 0), ("", "456", 2), ("15a", "456", 2),
+                ("157", "", 2), ("157", "0", 2), ("157", "456,457", 2),
+                ("157", "456x", 2), ("157", " 456", 2), ("157", "-456", 2),
+            ):
+                with self.subTest(job=name, number=number, artifact_id=artifact_id):
+                    result = subprocess.run(["bash", "-c", validate["run"]],
+                                            env={"SET": number, "ARTIFACT_ID": artifact_id},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_publish_gates_run_before_key_import(self):
+        verify = self.job(VERIFY)
+        steps = [self.step(verify, s) for s in (
+            "download-set", "provenance", "recipe", "check-set", "rebuild-tags", "verified",
+        )]
+        self.assert_order(verify, *steps)
+        _, provenance, recipe, check_set, tags, verified = steps
+        self.assertIn("bin/verify-provenance.sh", provenance["run"])
+        for var, value in (
+            ("--repo", '"$GITHUB_REPOSITORY"'), ("--run-id", '"$GITHUB_RUN_ID"'),
+            ("--run-attempt", '"$GITHUB_RUN_ATTEMPT"'), ("--commit", '"$GITHUB_SHA"'),
+        ):
+            self.assertIn(f"{var} {value}", provenance["run"])
+        self.assertIn("gh api", recipe["run"])
+        self.assertIn("bin/check-set.sh", check_set["run"])
+        self.assertEqual(check_set["env"]["BUILD_INPUTS"], "${{ toJSON(inputs) }}")
+        self.assertEqual(normalised(tags["if"]), "${{ inputs.kind == 'rebuild' }}")
+        self.assertFalse(continues_on_error(tags), tags)
+        self.assertEqual(verify["outputs"], {
+            "artifact-id": "${{ steps.verified.outputs.artifact-id }}",
+        })
+        self.assertIn('printf \'artifact-id=%s\\n\' "$ARTIFACT_ID" >>"$GITHUB_OUTPUT"',
+                      verified["run"])
+        self.assertEqual(verify["steps"][-1], verified)
+        for step in (provenance, recipe, check_set, verified):
+            self.assert_required(step)
+
+        for name in PUBLISHERS:
+            job = self.job(name)
+            sign, publish = self.step(job, "sign"), self.step(job, "publish")
+            self.assert_order(job, self.step(job, "download-set"), sign, publish)
+            self.assertIn("bin/sign-set.sh", sign["run"])
+            self.assertIn("bin/publish-candidates.sh", publish["run"])
+            if name == "publish-repo":
+                refuse = self.step(job, "refuse-rebuild")
+                self.assert_order(job, self.step(job, "download-set"), refuse, sign, publish)
+                self.assertEqual(normalised(refuse["if"]), "${{ inputs.kind == 'rebuild' }}")
+                self.assertFalse(continues_on_error(refuse))
+                result = subprocess.run(["bash", "-c", refuse["run"]], capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(b"Task 10", result.stderr)
+                for step in (sign, publish):
+                    self.assertEqual(normalised(step["if"]), "${{ inputs.kind == 'candidate' }}")
+                    self.assertFalse(continues_on_error(step), step)
+            else:
+                self.assert_required(sign)
+                self.assert_required(publish)
+
+    def test_rebuild_tag_commands_validate_both_and_keep_failure_output_out_of_the_log(self):
+        tags = self.step(self.job(VERIFY), "rebuild-tags")
+        self.assertEqual(tags["env"], {
+            "KWIN_TAG": "${{ inputs.kwin_tag }}", "KWIN_COMMIT": "${{ inputs.kwin_commit }}",
+            "PF_TAG": "${{ inputs.pf_tag }}", "PF_COMMIT": "${{ inputs.pf_commit }}",
+        })
+        stub = """\
+import os
+import sys
+with open(os.environ["TAG_CALLS"], "a") as f:
+    print(*sys.argv[1:], file=f)
+if os.environ["FAIL_TAG"] == sys.argv[2]:
+    print("benign remote detail", file=sys.stderr)
+    sys.exit(8)
+"""
+        env = {"KWIN_TAG": "v6.8.4-pf1", "KWIN_COMMIT": "a" * 40,
+               "PF_TAG": "v0.9.1", "PF_COMMIT": "b" * 40}
+        kwin = f"https://github.com/archledger/kwin.git v6.8.4-pf1 {'a' * 40}"
+        pf = f"https://github.com/archledger/plasma-fusion.git v0.9.1 {'b' * 40}"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/verify-tag.py").write_text(stub)
+            calls = root / "tag-calls"
+            for fail_tag, status, expected in (
+                ("", 0, [kwin, pf]), ("v6.8.4-pf1", 8, [kwin]),
+                ("v0.9.1", 8, [kwin, pf]),
+            ):
+                with self.subTest(fail=fail_tag):
+                    calls.write_text("")
+                    result = subprocess.run(["bash", "-c", tags["run"]], cwd=root,
+                                            env={**env, "TAG_CALLS": str(calls),
+                                                 "FAIL_TAG": fail_tag},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(calls.read_text().splitlines(), expected)
+                    self.assertNotIn("benign remote detail", result.stdout + result.stderr)
+
+    def test_verifier_and_publishers_get_only_their_permissions_and_step_credentials(self):
+        verify = self.job(VERIFY)
+        self.assertEqual(verify["permissions"], {"contents": "read", "attestations": "read"})
+        self.assertNotIn("environment", verify)
+        self.assertFalse(secret_names(verify))
+        self.assertNotIn("bin/sign-set.sh", str(verify["steps"]))
+        for name in (VERIFY, *PUBLISHERS, "report"):
+            job = self.job(name)
+            self.assertNotIn("github.token", str(job.get("env", {})))
+            writer = name in PUBLISHERS
+            token_steps = {"provenance", "recipe"} if name == VERIFY else {
+                "publish" if writer else "report-failure",
+            }
+            token_used = [s for s in job["steps"] if "github.token" in str(s)]
+            self.assertEqual({s.get("id") for s in token_used}, token_steps)
+            self.assertTrue(all(s["env"].get("GH_TOKEN") == JOB_TOKEN for s in token_used))
+            if writer:
+                self.assertEqual(job["permissions"], {"contents": "write"})
+                self.assertNotIn("verify-provenance.sh", str(job["steps"]))
+                self.assertNotIn("verify-tag.py", str(job["steps"]))
+                self.assertNotIn("check-set.sh", str(job["steps"]))
+                sign = self.step(job, "sign")
+                if name == "publish-throwaway":
+                    self.assertFalse(secret_names(job))
+                    self.assertIn("--throwaway", sign["run"])
+                    self.assertIn("$GITHUB_STEP_SUMMARY", sign["run"])
+                else:
+                    self.assertEqual(secret_names(sign), {SIGNING_SECRET})
+                    self.assertEqual(secret_names({
+                        k: v for k, v in job.items() if k != "steps"
+                    }), set())
+                    self.assertFalse(any(secret_names(s) for s in job["steps"] if s != sign))
+                    self.assertIn("--key-env ARCH_REPO_SIGNING_KEY", sign["run"])
+
+    def test_signing_jobs_can_read_what_they_verify(self):
+        self.job(VERIFY)
+        for wf, name, job in jobs(self.workflows):
+            if environment_name(job) != ENVIRONMENT and (wf.name, name) != (BUILD_WORKFLOW, VERIFY):
+                continue
+            self.examined.add((wf.name, name))
+            scripts = "\n".join(script(step) for step in job["steps"])
+            perms = job.get("permissions") or {}
+            if "verify-provenance.sh" in scripts:
+                self.assertEqual(perms.get("attestations"), "read", name)
+            if re.search(r"\bgh\s+(?:run\s+download|api\b[^\n]*actions/runs/)", scripts):
+                self.assertEqual(perms.get("actions"), "read", name)
+
+    def test_report_uses_issues_write_only_after_a_build_workflow_failure(self):
+        report = self.job("report")
+        self.assertEqual(report["permissions"], {"contents": "read", "issues": "write"})
+        self.assertEqual(needs(report), ["build", "attest", VERIFY, *PUBLISHERS])
+        self.assertEqual(normalised(report["if"]),
+                         "${{ failure() && github.ref == 'refs/heads/main' }}")
+        self.assertNotIn("environment", report)
+        step = self.step(report, "report-failure")
+        self.assertIn('bin/report.sh open "build-$KIND-$TARGET"', step["run"])
+
+
 class PinTest(unittest.TestCase):
     def read(self, name: str) -> str:
         path = ROOT / name
@@ -1282,7 +1527,7 @@ class BuildCheckSelfTest(unittest.TestCase):
         workflows = [parse(BUILD_WORKFLOW, GOOD_BUILD)]
         for name, check in CHECKS.items():
             with self.subTest(name):
-                self.assertEqual(check(workflows, EXPECTED_JOBS)[1], [])
+                self.assertEqual(check(workflows, {"build.yml": ("build", "attest")})[1], [])
 
 
 if __name__ == "__main__":

@@ -15,6 +15,11 @@
 #   job). It checks out nothing and builds nothing: it downloads set-<R> from this run, checks it
 #   again, and records one build-provenance attestation naming every package. The podman build of
 #   the fork's Containerfile runs in the build job, away from the token (pre-flight ruling R21).
+# - verify-set: read-only. Verifies provenance and metadata for the immutable set artifact ID
+#   returned by build; also verifies both release tags for a rebuild (ruling R22).
+# - publish-throwaway / publish-repo: on main in repo-signing, download that same verified ID
+#   before signing. The key is scoped to the repository signing step; the release token is passed
+#   only to the publish script. Rebuilds stop until live publication is implemented.
 #
 # R, the set number and every package's pkgrel, is the run number + 100 (PKGREL_BASE). The run's
 # name carries the request, which the watch reads to find a build already asked for:
@@ -88,6 +93,7 @@ jobs:
       PKGREL_BASE: 100
     outputs:
       set: ${{ steps.set.outputs.r }}
+      artifact-id: ${{ steps.upload-set.outputs.artifact-id }}
     steps:
       - name: The set number
         id: set
@@ -200,6 +206,7 @@ jobs:
           fi
 
       - name: The set, for the publish jobs and a later promotion
+        id: upload-set
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: set-${{ steps.set.outputs.r }}
@@ -286,3 +293,299 @@ jobs:
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: set/*.pkg.tar.zst
+
+  verify-set:
+    name: "verify-set"
+    needs: [build, attest]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: "docker.io/library/archlinux@sha256:\
+      0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917"
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      attestations: read # gh attestation verify reads this repository's bundles.
+    env:
+      SET: ${{ needs.build.outputs.set }}
+      ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+      SET_DIR: /tmp/arch-repo-set
+      PF_PKGBUILD: /tmp/arch-repo-PKGBUILD
+    outputs:
+      artifact-id: ${{ steps.verified.outputs.artifact-id }}
+    steps:
+      - name: Require a decimal set and one positive decimal artifact ID
+        id: validate-set
+        run: |
+          set -euo pipefail
+          if ! [[ $SET =~ ^[0-9]+$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected a decimal set number and one positive decimal artifact ID' >&2
+            exit 2
+          fi
+
+      - name: Install the Arch tools
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg python >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the exact artifact uploaded by build in this run
+        id: download-set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          path: /tmp/arch-repo-set
+          digest-mismatch: error
+
+      - name: Verify each archive's provenance against this workflow run
+        id: provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bin/verify-provenance.sh --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA" "$SET_DIR"
+          printf 'Verified provenance for set %s, artifact %s\n' "$SET" "$ARTIFACT_ID"
+
+      - name: Read the pinned Plasma Fusion PKGBUILD as text
+        id: recipe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PF_COMMIT: ${{ inputs.pf_commit }}
+        run: |
+          set -euo pipefail
+          if ! [[ $PF_COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Expected a full Plasma Fusion commit' >&2
+            exit 2
+          fi
+          if ! gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/archledger/plasma-fusion/contents/packaging/arch/PKGBUILD?ref=$PF_COMMIT" \
+            >"$PF_PKGBUILD" 2>/dev/null; then
+            echo 'Could not read the Plasma Fusion PKGBUILD at the requested commit' >&2
+            exit 2
+          fi
+
+      - name: Check the set against the request and the package metadata
+        id: check-set
+        env:
+          BUILD_INPUTS: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          request=$(mktemp)
+          trap 'rm -f -- "$request"' EXIT
+          printf '%s\n' "$BUILD_INPUTS" >"$request"
+          bin/check-set.sh --inputs "$request" --pf-pkgbuild-text "$PF_PKGBUILD" \
+            --set "$SET" "$SET_DIR"
+
+      - name: Verify the owner's KWin and Plasma Fusion tags on rebuilds
+        id: rebuild-tags
+        if: ${{ inputs.kind == 'rebuild' }}
+        env:
+          KWIN_TAG: ${{ inputs.kwin_tag }}
+          KWIN_COMMIT: ${{ inputs.kwin_commit }}
+          PF_TAG: ${{ inputs.pf_tag }}
+          PF_COMMIT: ${{ inputs.pf_commit }}
+        run: |
+          set -euo pipefail
+          check_tag() {
+            local project=$1
+            shift
+            # Git fetch can include remote-controlled text in its diagnostics.
+            if ! python bin/verify-tag.py "$@" >/dev/null 2>&1; then
+              printf '%s: could not verify the owner-signed tag at the requested commit\n' \
+                "$project" >&2
+              return 8
+            fi
+            printf '%s: owner-signed tag verified\n' "$project"
+          }
+          check_tag KWin https://github.com/archledger/kwin.git "$KWIN_TAG" "$KWIN_COMMIT"
+          check_tag 'Plasma Fusion' https://github.com/archledger/plasma-fusion.git \
+            "$PF_TAG" "$PF_COMMIT"
+
+      - name: Pass on the artifact ID only after verification has passed
+        id: verified
+        run: |
+          set -euo pipefail
+          printf 'artifact-id=%s\n' "$ARTIFACT_ID" >>"$GITHUB_OUTPUT"
+
+  publish-throwaway:
+    name: "publish-throwaway"
+    needs: [build, attest, verify-set]
+    if: >-
+      github.ref == 'refs/heads/main' && inputs.kind == 'candidate' && inputs.signing == 'throwaway'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: "docker.io/library/archlinux@sha256:\
+      0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917"
+    defaults:
+      run:
+        shell: bash
+    environment: repo-signing
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write # Publish assets to the candidates prerelease.
+    env:
+      SET: ${{ needs.build.outputs.set }}
+      ARTIFACT_ID: ${{ needs.verify-set.outputs.artifact-id }}
+      SET_DIR: /tmp/arch-repo-set
+      SIGNED_DIR: /tmp/arch-repo-signed
+      DB: >-
+        ${{ inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta'
+            || 'plasma-fusion-full-candidates' }}
+    steps:
+      - name: Require a decimal set and one positive decimal artifact ID
+        id: validate-set
+        run: |
+          set -euo pipefail
+          if ! [[ $SET =~ ^[0-9]+$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected a decimal set number and one positive decimal artifact ID' >&2
+            exit 2
+          fi
+
+      - name: Install the Arch tools
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg python >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the exact artifact verified in this run
+        id: download-set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify-set.outputs.artifact-id }}
+          path: /tmp/arch-repo-set
+          digest-mismatch: error
+
+      - name: Sign the set with a trial key
+        id: sign
+        run: |
+          set -euo pipefail
+          fingerprint=$(bin/sign-set.sh --db "$DB" --throwaway --keys-dir keys \
+            "$SET_DIR" "$SIGNED_DIR")
+          printf '%s\n' "$fingerprint"
+          printf '%s\n' "$fingerprint" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Publish to the candidates prerelease
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bin/publish-candidates.sh --repo "$GITHUB_REPOSITORY" --db "$DB" "$SIGNED_DIR"
+
+  publish-repo:
+    name: "publish-repo"
+    needs: [build, attest, verify-set]
+    if: github.ref == 'refs/heads/main' && inputs.signing == 'repo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: "docker.io/library/archlinux@sha256:\
+      0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917"
+    defaults:
+      run:
+        shell: bash
+    environment: repo-signing
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write # Publish assets to the candidates prerelease.
+    env:
+      SET: ${{ needs.build.outputs.set }}
+      ARTIFACT_ID: ${{ needs.verify-set.outputs.artifact-id }}
+      SET_DIR: /tmp/arch-repo-set
+      SIGNED_DIR: /tmp/arch-repo-signed
+      DB: >-
+        ${{ inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta'
+            || 'plasma-fusion-full-candidates' }}
+    steps:
+      - name: Require a decimal set and one positive decimal artifact ID
+        id: validate-set
+        run: |
+          set -euo pipefail
+          if ! [[ $SET =~ ^[0-9]+$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
+            echo 'Expected a decimal set number and one positive decimal artifact ID' >&2
+            exit 2
+          fi
+
+      - name: Install the Arch tools
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg python >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Download the exact artifact verified in this run
+        id: download-set
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify-set.outputs.artifact-id }}
+          path: /tmp/arch-repo-set
+          digest-mismatch: error
+
+      - name: Refuse live publication until Task 10
+        id: refuse-rebuild
+        if: ${{ inputs.kind == 'rebuild' }}
+        run: |
+          set -euo pipefail
+          echo 'The rebuild passed verification; live publication is disabled until Task 10' >&2
+          exit 2
+
+      - name: Sign the candidate with the repository key
+        id: sign
+        if: ${{ inputs.kind == 'candidate' }}
+        env:
+          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+        run: >-
+          bin/sign-set.sh --db "$DB" --key-env ARCH_REPO_SIGNING_KEY --keys-dir keys
+          "$SET_DIR" "$SIGNED_DIR"
+
+      - name: Publish to the candidates prerelease
+        id: publish
+        if: ${{ inputs.kind == 'candidate' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          bin/publish-candidates.sh --repo "$GITHUB_REPOSITORY" --db "$DB" "$SIGNED_DIR"
+
+  report:
+    name: "report"
+    needs: [build, attest, verify-set, publish-throwaway, publish-repo]
+    if: ${{ failure() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # Maintain one issue per build condition.
+    concurrency:
+      group: arch-repo-report-${{ inputs.kind }}-${{ inputs.target }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Open or update the failure issue
+        id: report-failure
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ inputs.kind }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          body=$(mktemp)
+          trap 'rm -f -- "$body"' EXIT
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          printf 'The Arch %s build for %s failed.\n\n[Run %s, attempt %s](%s/attempts/%s)\n' \
+            "$KIND" "$TARGET" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$run" "$GITHUB_RUN_ATTEMPT" >"$body"
+          bin/report.sh open "build-$KIND-$TARGET" "Arch $KIND build failed for $TARGET" "$body"
