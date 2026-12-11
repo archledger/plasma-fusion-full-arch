@@ -64,13 +64,15 @@ esac
 EOF
   fake makepkg <<'EOF'
 #!/bin/bash
-# makepkg in a directory holding a PKGBUILD: logs who runs it and its whole argv, and refuses
-# loudly any option that skips a source check. --printsrcinfo prints the recipe's .SRCINFO with
-# the source and validpgpkeys the stamp wrote; --nobuild checks the source out (knobs fail its
-# ?signed check, fail it otherwise, or move its HEAD); --noextract and --nodeps build the recipe's
-# packages from $FAKE/pkgs/<recipe>/.
+# makepkg in a directory holding a PKGBUILD: logs who runs it, its whole argv and the recipe, and
+# refuses loudly any option that skips a source check. --printsrcinfo prints the recipe's .SRCINFO
+# with the source and validpgpkeys the stamp wrote; --nobuild checks the source out (knobs fail its
+# ?signed check, fail it otherwise, or move its HEAD), and logs a PREPARE line when it is not told
+# --noprepare: the place the real makepkg would run a prepare() (no fixture defines one, and
+# nothing is run); --noextract and --nodeps build the recipe's packages from $FAKE/pkgs/<recipe>/.
 set -euo pipefail
-echo "makepkg user=${FAKE_USER:-root} $*" >>"$FAKE/log/calls"
+id=$(sed -n 's/^# fake-recipe: //p' PKGBUILD)
+echo "makepkg user=${FAKE_USER:-root} $* [recipe=${id:-unstamped}]" >>"$FAKE/log/calls"
 for a; do
   case $a in
     --skippgpcheck | --skipinteg | --skipchecksums)
@@ -79,7 +81,6 @@ for a; do
       exit 99 ;;
   esac
 done
-id=$(sed -n 's/^# fake-recipe: //p' PKGBUILD)
 source=$(sed -n 's/^# fake-source: //p' PKGBUILD)
 case " $* " in
   *" --printsrcinfo "*)
@@ -101,6 +102,10 @@ case " $* " in
     fi
     src=${source%%::*}
     mkdir -p "src/$src"
+    case " $* " in
+      *" --noprepare "*) ;;
+      *) echo "PREPARE-WOULD-RUN [recipe=$id] before its HEAD was checked" >>"$FAKE/log/calls" ;;
+    esac
     head=$(sed -n 's/^# fake-commit: //p' PKGBUILD)
     if [ -f "$FAKE/knobs/head-$id" ]; then head=$(cat "$FAKE/knobs/head-$id"); fi
     echo "$head" >"src/$src/HEAD-fake" ;;
@@ -912,6 +917,31 @@ check_unresolved_needed_needs_an_elf_of_the_set() {
   expect_exit 6 "plasma-fusion-copytext" "libghost.so.1" || return 0
 }
 
+# makepkg's first call for each recipe downloads, verifies (?signed included) and extracts with
+# --noprepare, so no prepare() could run before the checkout's HEAD is checked; the build
+# (--noextract) comes only after that check.
+check_sources_fetched_without_prepare_before_the_head_check() {
+  local kind id fetch head build
+  for kind in candidate rebuild; do
+    again
+    A[--kind]=$kind A[--target]=extra
+    expect_exit 0 || return 0
+    [ "$(calls '^makepkg .*--nobuild' | wc -l)" = 2 ] ||
+      fail "$kind: $(calls '^makepkg .*--nobuild' | wc -l) --nobuild calls, not 2"
+    [ "$(calls '^makepkg .*--nobuild' | grep -vc -- ' --noprepare ')" = 0 ] ||
+      fail "$kind: --nobuild without --noprepare: $(calls '^makepkg .*--nobuild')"
+    ! called '^PREPARE-WOULD-RUN ' || fail "$kind: $(calls '^PREPARE-WOULD-RUN ')"
+    for id in kwin-fusion plasma-fusion; do
+      fetch=$(line_of "^makepkg user=builder .*--nobuild.* \\[recipe=$id\\]$")
+      head=$(line_of "^git user=builder -C .*/src/$id rev-parse HEAD$")
+      build=$(line_of "^makepkg user=builder .*--noextract.* \\[recipe=$id\\]$")
+      [ -n "$fetch" ] && [ -n "$head" ] && [ -n "$build" ] && [ "$fetch" -lt "$head" ] &&
+        [ "$head" -lt "$build" ] || fail "$kind $id: fetch at line ${fetch:-none}, HEAD check" \
+        "at ${head:-none}, build at ${build:-none}"
+    done
+  done
+}
+
 # makepkg --nobuild failing other than in its signature check is named as makepkg's failure.
 check_nobuild_failure_names_makepkg() {
   touch "$F/knobs/nobuild-fails-kwin-fusion"
@@ -954,6 +984,7 @@ CHECKS=(
   check_needed_owned_by_no_package_exits_6
   check_unresolved_needed_needs_an_elf_of_the_set
   check_nobuild_failure_names_makepkg
+  check_sources_fetched_without_prepare_before_the_head_check
 )
 for c in "${CHECKS[@]}"; do
   CURRENT=$c before=${#FAILED[@]}

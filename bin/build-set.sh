@@ -37,9 +37,10 @@
 #      the pins from the target's repositories.
 #   5. kwin-fusion stamped and built as builder. Its .SRCINFO must name the fork at --kwin-commit,
 #      or for a rebuild at TAG with ?signed and the release key as validpgpkeys [5]. Root
-#      installs the depends and makedepends the build root lacks; makepkg --nobuild fetches the
-#      source (?signed check of a tag [5]); its HEAD must be --kwin-commit [5]; then makepkg
-#      --noextract builds it. No makepkg call skips a source check.
+#      installs the depends and makedepends the build root lacks; makepkg --nobuild --noprepare
+#      downloads, verifies (?signed check of a tag [5]) and extracts the source, running no
+#      prepare(); its HEAD must be --kwin-commit [5]; then makepkg --noextract builds that
+#      checked tree. No makepkg call skips a source check.
 #   6. pacman -Rdd kwin and pacman -U kwin-fusion, in the container only.
 #   7. Plasma Fusion's PKGBUILD stamped and built the same way, HEAD against --pf-commit [5].
 #      Every pinned name installed in the build root must still be at its pinned version [3].
@@ -367,11 +368,16 @@ build_recipe() {
     die 1 "$name: makepkg cannot read the stamped recipe"
   src=$(check_stamped_source "$name" "$srcinfo" "$url" "$commit" "$tag") || exit $?
   install_depends "$srcinfo"
-  # The sources, with the ?signed check of a tag; the C locale makes makepkg's message readable.
-  # --nobuild also runs the recipe's prepare(), before the HEAD check below: the recipes have
-  # none, and must not get one, or code of an unchecked checkout would run first.
+  # The sources: downloaded, verified (the ?signed check of a tag) and extracted, with
+  # --noprepare so that no prepare() runs before the HEAD check below; makepkg --noextract then
+  # builds from that checked tree. This does not stop makepkg from sourcing the PKGBUILD, whose
+  # top level is the stamped recipe, and --nobuild would still run a pkgver() or verify() before
+  # the HEAD check. The order fits today's fixed-version recipes, which define none of prepare(),
+  # pkgver() or verify(); it must be revisited if a recipe ever needs one. The C locale makes
+  # makepkg's messages readable.
   log=$W/$name-sources.log
-  as_builder "$dir" env LC_ALL=C makepkg --nobuild --noconfirm --nocolor >"$log" 2>&1 || rc=$?
+  as_builder "$dir" env LC_ALL=C makepkg --nobuild --noprepare --noconfirm --nocolor >"$log" 2>&1 ||
+    rc=$?
   if [ "$rc" != 0 ]; then
     cat -- "$log" >&2
     if grep -q 'One or more PGP signatures could not be verified' "$log"; then

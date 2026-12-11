@@ -34,6 +34,20 @@ order() {
 }
 # first_server CONF REPO: the first mirror pacman would use for REPO.
 first_server() { pacman-conf -c "$1" --repo="$2" Server | sed -n 1p; }
+# conf_with_core NAME LINE...: a copy of the container's pacman.conf, $W/NAME.conf, with each LINE
+# added at the top of its [core] section.
+conf_with_core() {
+  local name=$1
+  shift
+  ADD=$(printf '%s\n' "$@") awk '{ print } /^\[core\][ \t]*$/ { print ENVIRON["ADD"] }' \
+    /etc/pacman.conf >"$W/$name.conf"
+  echo "$W/$name.conf"
+}
+# repo_lines CONF: the lines of CONF's repository sections, without headers, comments or blanks.
+repo_lines() {
+  awk '/^[ \t]*\[[^]]*\][ \t]*$/ { sec = $0; next }
+    sec != "" && sec !~ /^[ \t]*\[options\]/ && !/^[ \t]*(#|$)/' "$1"
+}
 
 check_order_extra() {
   order extra "core extra"
@@ -69,6 +83,56 @@ check_runs_again_with_another_target() {
     fail "[options] changed: Architecture $(pacman-conf -c "$c" Architecture)"
 }
 
+# Only [core]'s mirror lines (Include, Server) are copied into the target's repositories. A
+# directive that belongs to one repository, such as Usage or a stricter SigLevel, is not, and the
+# repositories read back with pacman's defaults and [options]' SigLevel.
+check_copies_only_mirror_directives() {
+  local c other r
+  c=$(conf_with_core perrepo 'Usage = Search' 'SigLevel = PackageRequired DatabaseRequired')
+  bash "$REPOS" testing "$c" || { fail "repos.sh testing exited $?"; return 0; }
+  [ "$(repo_list "$c")" = "core-testing core extra-testing extra" ] ||
+    fail "order: $(repo_list "$c")"
+  other=$(repo_lines "$c" | grep -vE '^[ \t]*(Include|Server)[ \t]*=' || true)
+  [ -z "$other" ] || fail "copied into the repositories: $(sort -u <<<"$other" | paste -sd ';')"
+  for r in core-testing core extra-testing extra; do
+    [ "$(pacman-conf -c "$c" --repo="$r" Usage)" = "$(pacman-conf --repo=extra Usage)" ] ||
+      fail "$r's Usage is $(pacman-conf -c "$c" --repo="$r" Usage | paste -sd ' ')"
+    [ "$(pacman-conf -c "$c" --repo="$r" SigLevel)" = "$(pacman-conf --repo=extra SigLevel)" ] ||
+      fail "$r's SigLevel is $(pacman-conf -c "$c" --repo="$r" SigLevel | paste -sd ' ')"
+  done
+  [ "$(pacman-conf -c "$c" SigLevel)" = "$(pacman-conf SigLevel)" ] ||
+    fail "[options]' SigLevel changed: $(pacman-conf -c "$c" SigLevel | paste -sd ' ')"
+  [ "$(first_server "$c" extra-testing)" = "$(first_server /etc/pacman.conf extra |
+    sed 's|/extra/os/|/extra-testing/os/|')" ] || fail "extra-testing's mirror is not core's"
+}
+
+# The mirror lines are kept as written (spacing included) and in their order.
+check_keeps_mirror_lines_as_written() {
+  local c=$W/written.conf server include='Include = /etc/pacman.d/mirrorlist'
+  # shellcheck disable=SC2016 # $repo and $arch are pacman's, written literally
+  server='  Server  =  https://mirror.example/$repo/os/$arch'
+  printf '%s\n' '[options]' 'Architecture = x86_64' 'SigLevel = Required DatabaseOptional' '' \
+    '[core]' "$server" 'Usage = Sync' "$include" >"$c"
+  bash "$REPOS" extra "$c" || { fail "repos.sh extra exited $?"; return 0; }
+  [ "$(repo_lines "$c")" = "$(printf '%s\n' "$server" "$include" "$server" "$include")" ] ||
+    fail "repository lines: $(repo_lines "$c")"
+  [ "$(first_server "$c" extra)" = "https://mirror.example/extra/os/x86_64" ] ||
+    fail "extra's first server is $(first_server "$c" extra)"
+}
+
+# A [core] section without an Include or Server line gives no mirrors: refused, CONF unchanged.
+check_refuses_core_without_mirrors() {
+  local c=$W/nomirror.conf rc=0
+  printf '%s\n' '[options]' 'Architecture = auto' '' '[core]' 'SigLevel = Never' 'Usage = All' \
+    '' '[extra]' 'Include = /etc/pacman.d/mirrorlist' >"$c"
+  cp "$c" "$W/nomirror.before"
+  bash "$REPOS" testing "$c" 2>"$W/nomirror.err" || rc=$?
+  [ "$rc" = 2 ] || fail "a [core] without mirrors exited $rc, not 2"
+  grep -q 'no Include or Server line' "$W/nomirror.err" ||
+    fail "message: $(cat "$W/nomirror.err")"
+  same "$W/nomirror.before" "$c" || fail "the refusal changed $c"
+}
+
 check_refuses_unknown_target_or_conf() {
   local c rc=0
   c=$(conf refuse)
@@ -83,7 +147,9 @@ check_refuses_unknown_target_or_conf() {
 }
 
 CHECKS=(check_order_extra check_order_testing check_order_kde_unstable
-  check_runs_again_with_another_target check_refuses_unknown_target_or_conf)
+  check_runs_again_with_another_target check_refuses_unknown_target_or_conf
+  check_copies_only_mirror_directives check_keeps_mirror_lines_as_written
+  check_refuses_core_without_mirrors)
 for c in "${CHECKS[@]}"; do
   CURRENT=$c before=${#FAILED[@]}
   "$c" || true # a check reports through fail; its status is not the verdict

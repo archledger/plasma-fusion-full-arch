@@ -102,11 +102,14 @@ must have; a mirror behind them fails the build, and the next watch asks again.
 `.github/ci/Containerfile.arch` at the requested kwin commit, on `image.ref`'s pinned base. In it,
 `bin/build-set.sh` builds the nine packages as the unprivileged user `builder`. The recipes come
 from the recipes commit, and Plasma Fusion's PKGBUILD and login check from the Plasma Fusion
-commit. `bin/repos.sh` enables the target's Arch repositories in the Arch wiki's order. The job
-holds no secret and only `contents: read`. The container gets the script's arguments and nothing
-of the runner's environment, and sees the checkout read-only; only `out/` is writable. Before
-anything is uploaded, the job fails if `out/` holds anything but regular files and directories
-that the runner owns: upload-artifact follows symlinks.
+commit. `bin/repos.sh` enables the target's Arch repositories in the Arch wiki's order, each with
+the `Include` and `Server` lines of the image's `[core]`. makepkg first downloads, verifies and
+extracts each source without running a `prepare()` (the recipes have none), and builds only once
+the checkout is the requested commit. The job holds no secret and only `contents: read`. The
+container gets the script's arguments and nothing of the runner's environment, and sees the
+checkout read-only; only `out/` is writable. Before anything is uploaded, the job fails if `out/`
+holds anything but regular files and directories that the runner owns: upload-artifact follows
+symlinks.
 
 Before it writes the manifest `set.json`, the build checks the set. Each check that fails has its
 own exit code in the log:
