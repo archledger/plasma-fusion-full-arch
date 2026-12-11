@@ -479,6 +479,19 @@ BREAKS = [
      "          ALL: ${{ format('}}{0}', toJSON(secrets)) }}\n", {"source-building", "secret"}),
     ("a computed secret name in the signing job", "          GH_TOKEN:",
      "          ONE: ${{ secrets[matrix.name] }}\n          GH_TOKEN:", {"secret"}),
+    ("a formatted secret name in the signing job", "          GH_TOKEN:",
+     "          ONE: ${{ secrets[format('{0}_KEY', 'X')] }}\n          GH_TOKEN:", {"secret"}),
+    ("secrets['X'] in the build job", "      - run: bin/build-set.sh\n",
+     "      - run: bin/build-set.sh\n        env:\n          X: ${{ secrets['X'] }}\n",
+     {"source-building", "secret"}),
+    ('the signing secret as secrets["…"]', "secrets.ARCH_REPO_SIGNING_KEY",
+     'secrets["ARCH_REPO_SIGNING_KEY"]', set()),
+    ("the signing secret as secrets['…']", "secrets.ARCH_REPO_SIGNING_KEY",
+     "secrets['ARCH_REPO_SIGNING_KEY']", set()),
+    ("a reusable workflow call with secrets: inherit", "run: bin/sign-set.sh --key-env KEY\n",
+     f"run: bin/sign-set.sh --key-env KEY\n  call:\n"
+     f"    uses: archledger/other/.github/workflows/x.yml@{SHA} # v1.0.0\n"
+     "    secrets: inherit\n", {"secret"}),
     ("a bare if: naming a secret in the build job", "  build:\n    runs-on: ubuntu-24.04\n",
      "  build:\n    if: secrets.X != ''\n    runs-on: ubuntu-24.04\n",
      {"source-building", "secret"}),
@@ -518,6 +531,7 @@ class CheckSelfTest(unittest.TestCase):
         for what, old, new, failing in BREAKS:
             with self.subTest(what):
                 self.assertEqual(GOOD.count(old), 1, old)
+                self.assertNotEqual(GOOD.replace(old, new), GOOD)
                 found = self.problems(GOOD.replace(old, new))
                 self.assertEqual({k for k, v in found.items() if v}, failing, found)
 
