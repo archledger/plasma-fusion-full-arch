@@ -10,8 +10,11 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. So far this repository holds its pins and its checks. The build, publish
-and watch workflows come next. Nothing is published yet, and the repository key does not exist.
+Status: being set up. So far this repository holds its pins, its checks, and the code the
+workflows will share (`arch_repo/`): it reads a set's manifest, compares versions as pacman does,
+reads a PKGBUILD's package names without running it, and checks the owner's signed tags. The
+build, publish and watch workflows come next. Nothing is published yet, and the repository key
+does not exist.
 
 ## Why a separate repository
 
@@ -116,6 +119,12 @@ rotation and revocation are written here when it is made.
   open a pull request. An image too old for Arch's current keyring fails the build; this bump is
   the fix.
 - `keys/never-sign.fpr`: fingerprints that must never sign here, the owner's release key first.
+- `keys/release-signing-key.asc`: the public half of the owner's release key, a copy of
+  archledger/plasma-fusion's `.github/release-signing-key.asc`. It never signs here: it only
+  verifies the owner's signed tags. `bin/verify-tag.py REPO_URL TAG COMMIT` checks that a tag
+  is annotated, points at the tested commit and carries the owner's signature. It reads the key
+  into a temporary keyring and refuses a key file whose fingerprint is not
+  `F35053398E3C80FE20891B82C10B8492BD7F30C6`, exiting 8 with the reason.
 
 ## Checks
 

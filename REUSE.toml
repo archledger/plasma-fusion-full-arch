@@ -7,8 +7,16 @@ version = 1
 SPDX-PackageName = "plasma-fusion-full-arch"
 SPDX-PackageSupplier = "Wisbendji Fimerlus <archledger236@gmail.com>"
 
-# The pins (one value per file) and the test fixtures (JSON has no comment syntax)
+# The pins (one value per file), the owner's public release key (a byte copy of
+# archledger/plasma-fusion's .github/release-signing-key.asc, annotated the same way there) and
+# the test fixtures (JSON has no comment syntax)
 [[annotations]]
-path = ["recipes.ref", "image.ref", "keys/never-sign.fpr", "tests/fixtures/**/*.json"]
+path = [
+    "recipes.ref",
+    "image.ref",
+    "keys/never-sign.fpr",
+    "keys/release-signing-key.asc",
+    "tests/fixtures/**/*.json",
+]
 SPDX-FileCopyrightText = "2026 Wisbendji Fimerlus <archledger236@gmail.com>"
 SPDX-License-Identifier = "CC0-1.0"
