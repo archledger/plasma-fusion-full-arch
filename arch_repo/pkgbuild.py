@@ -9,40 +9,39 @@ either value is refused. So is any other line that names pkgname or pkgver, othe
 $name or ${name} reference or a whole-line comment: a second or indented assignment, +=,
 declare, printf -v, eval, a pkgver() function, or an expansion such as ${pkgname[9]:=x}.
 
-A column-0 assignment is read only when every line before it, comments and blank lines aside, is
-plain top-level text. Otherwise bash might run it inside a function, a compound command, a
-backslash or list continuation, a heredoc or a multi-line string, where it sets nothing at the
-top level. So the reader refuses when an earlier line:
-- opens a function or a compound command;
-- ends in a backslash, &&, || or |;
-- opens a heredoc;
-- leaves a quote, a ( or a { open.
+A column-0 assignment is read only when every line before the later of the two is on an
+allowlist of plain top-level text:
+- a comment: # at the start of the line, after optional whitespace;
+- a blank line;
+- NAME=word, where NAME is a shell identifier and word holds no quote, $, \\, (, ), {, }, ;, &,
+  |, <, >, backquote or whitespace;
+- the lines of the pkgname=(…) array itself, which have their own rule.
+Anything else before that point is refused, naming the line. On such a line bash could have
+opened a function, a compound command, a continuation, a heredoc or a multi-line string, where
+the assignment sets nothing at the top level. The reader refuses rather than models bash, and
+a recipe that puts pkgname and pkgver first, as Plasma Fusion's do, passes.
 
-That is not proof that bash would agree. bash can also set a variable through a name it builds
-at run time (eval or declare with an expanded name, say), which no static reading can see. The
-publish job's check-set.sh is the check that holds: it compares this answer with the name and
-version in every built package's .PKGINFO, so a PKGBUILD read wrongly here refuses the set.
+The limit is after the assignments. bash can still set either name at run time, for example
+with `declare pkg''ver=2` or `unset pkg\\ver`, which spell the name in a way no reading of the
+text finds. The publish job's check-set.sh is the backstop: it compares this answer with the
+name and version in every built package's .PKGINFO, so a PKGBUILD read wrongly refuses the set.
 """
 
 import re
 
-from .versions import NAME
+from .versions import NAME, PKGVER
 
 # pkgname or pkgver as a word, with the $ or ${ before it and the } after it, if any.
 _MENTION = re.compile(r"(\$\{|\$)?\b(pkgname|pkgver)\b(\})?")
 _NAME = re.compile(NAME)
 # A plain pkgver (makepkg refuses -, : and /), then at most a comment. bash starts a comment
 # only at the start of a word: pkgver=1#x is 1#x.
-_PKGVER = re.compile(r"([A-Za-z0-9._+~]+)(?:[ \t]+(?:#.*)?)?")
+_PKGVER = re.compile(rf"({PKGVER})(?:[ \t]+(?:#.*)?)?")
 _AFTER_ARRAY = re.compile(r"(?:[ \t]+(?:#.*)?)?")
 # bash's default IFS, which splits the words of pkgname=(…).
 _IFS = re.compile(r"[ \t\n]+")
-# A line that opens a function (NAME() or the function keyword) or a compound command, at the
-# start of the line or after an operator: if, case, for, select, while, until, coproc, {, ( or [[.
-_OPENS = re.compile(r"^\s*[A-Za-z_][\w.:-]*\s*\(\s*\)|(?:^|[;&|(){}!])\s*(?:(?:if|case|for|"
-                    r"select|while|until|function|coproc)\b|\{|\(|\[\[)")
-# A list that goes on to the next line: a line ending in &&, || or |.
-_LIST_GOES_ON = re.compile(r"(?:&&|\|\|?)[ \t]*$")
+# The allowlist's NAME=word line.
+_PLAIN_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=[^'\"$\\(){};&|<>`\s]*")
 
 
 class PkgbuildError(ValueError):
@@ -70,21 +69,10 @@ def _assignments(lines: list[str]) -> dict[str, int]:
     return found
 
 
-def _not_plain(line: str) -> str | None:
-    """Why a column-0 line after this one might not be a top-level command, if it might not."""
-    if _OPENS.search(line):
-        return "opens a function or a compound command"
-    if line.endswith("\\"):
-        return "goes on to the next line with a backslash"
-    if "<<" in line:
-        return "opens a heredoc"
-    if any(line.count(quote) % 2 for quote in "'\"`"):
-        return "leaves a quote open"
-    if line.count("(") > line.count(")") or line.count("{") > line.count("}"):
-        return "leaves a ( or { open"
-    if _LIST_GOES_ON.search(line):
-        return "goes on to the next line with &&, || or |"
-    return None
+def _plain(line: str) -> bool:
+    """Whether a line is on the allowlist: a comment, a blank line or NAME=word."""
+    return (not line.strip() or line.lstrip().startswith("#")
+            or bool(_PLAIN_ASSIGNMENT.fullmatch(line)))
 
 
 def static_names_and_version(text: str) -> tuple[list[str], str]:
@@ -99,19 +87,13 @@ def static_names_and_version(text: str) -> tuple[list[str], str]:
     if not _AFTER_ARRAY.fullmatch(rest[close + 1:].split("\n", 1)[0]):
         raise PkgbuildError("more than pkgname=(…) on its closing line")
     # A column-0 assignment is top-level only if no line before it could have put it inside
-    # something else. So every earlier line, apart from comments, blank lines and the two
-    # assignments themselves (read by their own rules), must be plain top-level text. This
-    # refuses rather than models bash, and a recipe that puts pkgname and pkgver first passes.
-    names_end = at["pkgname"] + rest[:close].count("\n")
-    own = {*range(at["pkgname"], names_end + 1), at["pkgver"]}
+    # something else: every line before the later of the two must be on the allowlist, or be
+    # one of the pkgname=(…) array's own lines.
+    array_lines = range(at["pkgname"], at["pkgname"] + rest[:close].count("\n") + 1)
     for i in range(max(at["pkgname"], at["pkgver"])):
-        line = lines[i]
-        if i in own or not line.strip() or line.lstrip().startswith("#"):
-            continue
-        why = _not_plain(line)
-        if why:
-            raise PkgbuildError(f"line {i + 1} {why} before pkgname=(…) or pkgver=: only "
-                                "plain top-level lines may come before them")
+        if i not in array_lines and not _plain(lines[i]):
+            raise PkgbuildError(f"line {i + 1} is not plain top-level text (a comment, a blank "
+                                "line or NAME=word), and comes before pkgname=(…) or pkgver=")
     # A $, backquote, quote, parenthesis, backslash or # makes a word that is not a name.
     names = [word for word in _IFS.split(rest[1:close]) if word]
     for name in names:

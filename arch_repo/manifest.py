@@ -15,7 +15,7 @@ from datetime import datetime
 from typing import Literal
 
 from .tags import is_tag_name
-from .versions import FULL, NAME, UPSTREAM, upstream, vercmp
+from .versions import FULL, NAME, PKGVER, UPSTREAM, upstream, vercmp
 
 # The pacman databases: live, and the candidates of extra or testing, and of kde-unstable.
 DB_LIVE = "plasma-fusion-full"
@@ -48,7 +48,7 @@ _RUN_URL = re.compile(
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 _KEY = re.compile(r"[a-z][a-z0-9_]*")
 # A record value: a version as the part's CMake found it, which never has an epoch (R20).
-_RECORDED = re.compile(r"[A-Za-z0-9._+~]+")
+_RECORDED = re.compile(PKGVER)
 _EXPECT_PAIR = re.compile(rf"({NAME})=({UPSTREAM})")
 
 

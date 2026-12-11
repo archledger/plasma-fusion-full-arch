@@ -23,6 +23,44 @@ SEVEN = [
 ]
 PLAIN = "pkgname=(a b\n  c)\npkgver=1.2.3\n"
 
+# Recipes whose column-0 pkgname= or pkgver= bash never runs as a top-level assignment, because
+# an earlier line put it inside something else. bash 5.3 leaves the variable unset after
+# sourcing each one, which the fix-round-3 notes record.
+NOT_TOP_LEVEL = (
+    # Round 2: a function, a compound command, a continuation, a heredoc, a multi-line string.
+    "package() {\npkgname=(evil)\npkgver=9\n}\n",
+    "pkgname=(a)\nif false; then\npkgver=9\nfi\n",
+    "pkgname=(a)\necho \\\npkgver=9\n",
+    "pkgname=(a)\ncat <<EOF\npkgver=9\nEOF\n",
+    'pkgname=(a)\npkgdesc="a\npkgver=9\n"\n',
+    "pkgname=(a)\nx='\npkgver=9\n'\n",
+    "pkgname=(a)\nfoo=(\npkgver=9\n)\n",
+    "pkgname=(a)\nfalse &&\npkgver=9\n",
+    "pkgname=(a)\ntrue && while false; do\npkgver=9\ndone\n",
+    "pkgname=(a)\nx=`\npkgver=9\n`\n",
+    "pkgver=1\nfunction f {\npkgname=(evil)\n}\n",
+    "pkgver=1\ncase x in\ny)\npkgname=(evil)\n;;\nesac\n",
+    # Round 3, what counting characters missed: time or ! before a compound command, an escaped
+    # quote, a ) inside quotes or a comment, an operator before a comment, and |&.
+    "pkgname=(a)\ntime if false; then\npkgver=9\nfi\n",
+    "pkgname=(a)\n! time if false; then\npkgver=9\nfi\n",
+    "pkgname=(a)\ntime -p while false; do\npkgver=9\ndone\n",
+    "pkgname=(a)\ntime case x in\ny)\npkgver=9\n;;\nesac\n",
+    'pkgname=(a)\ntime ( echo ")"\npkgver=9\n)\n',
+    'pkgname=(a)\nx="a\\"b\npkgver=9\n"\n',
+    "pkgname=(a)\nx=$'a\\'b\npkgver=9\n'\n",
+    "pkgname=(a)\nx=\\''\npkgver=9\n'\n",
+    "pkgname=(a)\nx=\\``\npkgver=9\n`\n",
+    'pkgname=(a)\nx=(")"\npkgver=9\n)\n',
+    "pkgname=(a)\nx=( # )\npkgver=9\n)\n",
+    'pkgname=(a)\nx=$(echo ")"\npkgver=9\n)\n',
+    "pkgname=(a)\nx=$( # )\npkgver=9\n)\n",
+    "pkgname=(a)\nfalse && # c\npkgver=9\n",
+    "pkgname=(a)\ntrue || # c\npkgver=9\n",
+    "pkgname=(a)\ntrue | # c\npkgver=9\n",
+    "pkgname=(a)\ntrue |&\npkgver=9\n",
+)
+
 
 class StaticPkgbuildTest(unittest.TestCase):
     def assertRefused(self, text: str):
@@ -77,23 +115,25 @@ class StaticPkgbuildTest(unittest.TestCase):
     def test_refuses_an_assignment_inside_a_block_or_a_continuation(self):
         # Column-0 lines that bash never runs as top-level assignments, because an earlier line
         # opened a function, a compound command, a continuation, a heredoc or a string.
-        for text in (
-            "package() {\npkgname=(evil)\npkgver=9\n}\n",  # the review's case
-            "pkgname=(a)\nif false; then\npkgver=9\nfi\n",
-            "pkgname=(a)\necho \\\npkgver=9\n",
-            "pkgname=(a)\ncat <<EOF\npkgver=9\nEOF\n",
-            'pkgname=(a)\npkgdesc="a\npkgver=9\n"\n',
-            "pkgname=(a)\nx='\npkgver=9\n'\n",
-            # The same family, beyond the ruling's list: an open array or command substitution,
-            # a list continued after &&, a compound command after an operator, a backquote.
-            "pkgname=(a)\nfoo=(\npkgver=9\n)\n",
-            "pkgname=(a)\nfalse &&\npkgver=9\n",
-            "pkgname=(a)\ntrue && while false; do\npkgver=9\ndone\n",
-            "pkgname=(a)\nx=`\npkgver=9\n`\n",
-            "pkgver=1\nfunction f {\npkgname=(evil)\n}\n",
-            "pkgver=1\ncase x in\ny)\npkgname=(evil)\n;;\nesac\n",
-        ):
+        for text in NOT_TOP_LEVEL:
             self.assertRefused(text)
+
+    def test_only_plain_lines_come_before_the_assignments(self):
+        # The allowlist: comments, blank lines, NAME=word and the pkgname array itself.
+        text = ("# a comment's \"quote\n\n  # (indented\npkgbase=x_1.2+y\n"
+                "pkgname=(a\n b) # c\npkgver=1\n")
+        self.assertEqual(static_names_and_version(text), (["a", "b"], "1"))
+        for line in ("x='a'", "x=a b", "x=$y", "x=a;y", "x=a&", "x=a|b", "x=a>b", "x=a\\",
+                     "x=a{b", "x=a)", "x-y=a", "true", "export x=a"):
+            with self.subTest(line=line):
+                with self.assertRaises(PkgbuildError) as cm:
+                    static_names_and_version(f"{line}\npkgname=(a)\npkgver=1\n")
+                self.assertIn("line 1 ", str(cm.exception))
+        # pkgver before pkgname is a NAME=word line like any other: a trailing comment is not.
+        self.assertEqual(static_names_and_version("pkgver=1\npkgname=(a)\n"), (["a"], "1"))
+        with self.assertRaises(PkgbuildError) as cm:
+            static_names_and_version("pkgver=1 # c\npkgname=(a)\n")
+        self.assertIn("line 1 ", str(cm.exception))
 
     def test_words_split_as_bash_splits_them(self):
         # A no-break space is not in bash's IFS: a\xa0b is one word, and not a package name.

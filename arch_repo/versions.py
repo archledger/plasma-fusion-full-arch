@@ -13,8 +13,10 @@ from dataclasses import dataclass
 from typing import Literal
 
 NAME = r"[A-Za-z0-9@_+][A-Za-z0-9@._+-]*"
+# A version with neither epoch nor pkgrel: a pkgver, or a version as CMake records it.
+PKGVER = r"[A-Za-z0-9._+~]+"
 # An upstream version: [epoch:]pkgver (pins.sh's VERSION_RE).
-UPSTREAM = r"(?:[0-9]+:)?[A-Za-z0-9._+~]+"
+UPSTREAM = rf"(?:[0-9]+:)?{PKGVER}"
 # A full version: an upstream version and a pkgrel, integer[.integer].
 FULL = UPSTREAM + r"-[0-9]+(?:\.[0-9]+)?"
 _VERSION = re.compile(rf"({UPSTREAM})(?:-[0-9]+(?:\.[0-9]+)?)?")
