@@ -56,6 +56,9 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Shell tests
+        env:
+          # The rules-copy test reads one public file at recipes.ref.
+          GH_TOKEN: ${{ github.token }}
         run: bash tests/run-shell-tests.sh
 
   lint:

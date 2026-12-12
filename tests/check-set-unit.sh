@@ -1,0 +1,117 @@
+#!/bin/bash
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+set -euo pipefail
+work=$1
+pkgbuild=$work/PKGBUILD
+run_url=https://github.com/archledger/plasma-fusion-full-arch/actions/runs/20000000057
+cat >"$pkgbuild" <<'RECIPE'
+pkgbase=plasma-fusion
+pkgname=(plasma-fusion plasma-fusion-decoration plasma-fusion-settings
+         plasma-fusion-navigation plasma-fusion-quicklook plasma-fusion-copytext
+         plasma-fusion-style)
+pkgver=0.9.1
+RECIPE
+
+run_check() {
+  local expected=$1 why=$2 status=0
+  bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
+    --set 157 --run-url "$run_url" "$setdir" >"$work/output" 2>&1 || status=$?
+  if [ "$status" != "$expected" ] ||
+    { [ -n "$why" ] && ! grep -Fq -- "$why" "$work/output"; }; then
+    cat "$work/output" >&2
+    echo "expected exit $expected and '$why'; got exit $status" >&2
+    exit 1
+  fi
+}
+
+for entry in 'wrong-name:pkgname' 'wrong-fork-version:pkgver' 'wrong-rel:pkgver' \
+  'wrong-source:source=' 'wrong-recipes:recipes=' 'missing-conflict:conflict' \
+  'missing-epoch:conflict' 'missing-exact:depend' 'unknown-field:.PKGINFO'; do
+  setdir=$work/${entry%:*}
+  bash tests/make-fixture-set.sh "$setdir" 157 repo "${entry%:*}"
+  run_check 2 "${entry#*:}"
+  echo "  OK ${entry%:*}"
+done
+
+setdir=$work/valid
+bash tests/make-fixture-set.sh "$setdir"
+run_check 0 ''
+echo "  OK requested set"
+
+cp "$setdir/set.json" "$work/requested-set.json"
+for field in run_url image approval; do
+  python - "$work/requested-set.json" "$setdir/set.json" "$field" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+source, output, field = sys.argv[1:]
+manifest = json.loads(Path(source).read_text())
+values = {
+    "run_url": "https://github.com/archledger/plasma-fusion-full-arch/actions/runs/20000000058",
+    "image": "docker.io/library/archlinux@sha256:" + "0" * 64,
+    "approval": [{
+        "repo": "archledger/kwin", "commit": "a" * 40, "context": "full-profile/arch",
+        "state": "success", "description": "set=157", "target_url": None,
+        "created_at": "2026-12-11T06:00:00Z",
+    }],
+}
+manifest[field] = values[field]
+Path(output).write_text(json.dumps(manifest) + "\n")
+PY
+  run_check 2 "set.json $field"
+  echo "  OK otherwise-valid $field cannot override the trusted build context"
+done
+mv "$work/requested-set.json" "$setdir/set.json"
+status=0
+bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
+  --set 157 "$setdir" >"$work/output" 2>&1 || status=$?
+test "$status" = 2
+grep -Fq -- '--run-url' "$work/output"
+echo "  OK check-set requires the trusted run URL"
+
+kwin=$setdir/kwin-fusion-6.8.4.pf1-157-x86_64.pkg.tar.zst
+mv "$kwin" "$work/original"
+run_check 2 'missing'
+cp "$work/original" "$setdir/plasma-fusion-extra-0.9.1-157-any.pkg.tar.zst"
+run_check 2 'plasma-fusion-extra'
+mv "$setdir/plasma-fusion-extra-0.9.1-157-any.pkg.tar.zst" "$setdir/renamed.pkg.tar.zst"
+run_check 2 'renamed.pkg.tar.zst'
+mv "$setdir/renamed.pkg.tar.zst" "$setdir/kwin-fusion-debug-6.8.4.pf1-157-x86_64.pkg.tar.zst"
+run_check 2 'kwin-fusion-debug'
+rm -- "$setdir/kwin-fusion-debug-6.8.4.pf1-157-x86_64.pkg.tar.zst"
+ln -s "$work/original" "$kwin"
+run_check 2 'regular'
+rm -- "$kwin"
+cp "$work/original" "$kwin"
+printf x >>"$kwin"
+run_check 2 'sha256'
+mv "$work/original" "$kwin"
+echo "  OK package inventory, file types and digests"
+
+# The parser must reject an expression without running the recipe. The sentinel is inert data.
+cp "$pkgbuild" "$work/literal"
+# shellcheck disable=SC2016
+printf 'pkgname=("$(touch %s/ran)")\npkgver=0.9.1\n' "$work" >"$pkgbuild"
+run_check 2 'pkgname'
+test ! -e "$work/ran"
+mv "$work/literal" "$pkgbuild"
+echo "  OK PKGBUILD is only text"
+
+cp "$setdir/set.json" "$work/manifest"
+sed -i 's/"built_from": "commit"/"built_from": "tag"/' "$setdir/set.json"
+run_check 2 'built_from'
+sed 's/"candidate"/"rebuild"/;s/"testing"/"extra"/' "$work/manifest" >"$setdir/set.json"
+run_check 2 'built_from'
+sed -i 's/"built_from": "commit"/"built_from": "tag"/;s/"v0.9.1"/null/' "$setdir/set.json"
+run_check 2 'plasma_fusion.tag'
+cp "$work/manifest" "$setdir/set.json"
+echo "  OK source form and rebuild tags"
+
+sed -i 's/"signing": "repo"/"signing": "throwaway"/' "$setdir/set.json"
+run_check 2 'signing'
+cp "$work/manifest" "$setdir/set.json"
+sed -i 's/"signing": "repo"/"signing": "throwaway"/' "$work/inputs.json"
+run_check 2 'signing'
+echo "  OK signing input in both directions"

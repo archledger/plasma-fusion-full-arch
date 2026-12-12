@@ -1,0 +1,32 @@
+[
+  {
+    "attestation": {},
+    "verificationResult": {
+      "signature": {
+        "certificate": {
+          "runInvocationURI": "https://github.com/example/arch/actions/runs/111/attempts/1",
+          "sourceRepositoryDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      },
+      "statement": {
+        "subject": [
+          {
+            "name": "kwin-fusion-6.8.4.pf1-157-x86_64.pkg.tar.zst",
+            "digest": {
+              "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+            }
+          }
+        ],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+          "runDetails": {
+            "metadata": {
+              "invocationId": "https://github.com/example/arch/actions/runs/222/attempts/1"
+            }
+          }
+        }
+      },
+      "verifiedTimestamps": []
+    }
+  }
+]

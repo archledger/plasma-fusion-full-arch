@@ -10,11 +10,8 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. So far this repository holds its pins, its checks, the code the workflows
-share (`arch_repo/`), and the build workflow, which builds one set and keeps it as an artifact.
-The shared code reads a set's manifest, compares versions as pacman does, reads a PKGBUILD's
-package names without running it, and checks the owner's signed tags. The publish and watch
-workflows come next. Nothing is published yet, and the repository key does not exist.
+Status: being set up. The build workflow builds, attests and verifies each set, then signs and
+publishes candidates. The first hosted trial, repository key and live publication are pending.
 
 ## Why a separate repository
 
@@ -57,6 +54,24 @@ Server = https://github.com/archledger/plasma-fusion-full-arch/releases/download
 
 A candidates database holds one set at a time, and `current-<database>.json` names it. Every set
 also leaves its manifest `set-<R>.json` and its database `set-<R>.db` there.
+
+The publisher refuses sets older than the database's current or archived set manifests.
+It uploads packages before the snapshots and database aliases, then removes older packages
+only when their uploaded digests match the retained manifests for that database. It removes
+the matching package's signature first and leaves replacements and unpaired signatures for
+maintainer review. The snapshots and trial keys stay available.
+
+### Recovering a partial candidates upload
+
+`gh release upload --clobber` deletes a mutable alias before uploading its replacement. The
+alias can be missing or the database and its signature temporarily out of sync. Retrying with
+the same signed output skips unchanged assets and resumes cleanup. If a hosted job failed after
+reaching upload, dispatch a fresh build for a new set number: rerunning the signing job can produce
+different signature bytes and collide with immutable assets. The publisher refuses such collisions.
+
+A failed upload can leave an empty `starter` asset. The publisher never uses or automatically
+deletes it. If it occupies an alias the fresh set needs, a maintainer must inspect the failed
+asset before recovery. Package assets without a verified archived manifest are left in place.
 
 ## Sets
 
@@ -134,6 +149,26 @@ the only job with `id-token: write`, and it checks nothing out and builds nothin
 `set-<R>` from its own run, checks it again, and attests it. The fork's `Containerfile.arch` is
 built in the `build` job, so it never runs where the token is.
 
+## Provenance and signing
+
+The read-only `verify-set` job downloads the artifact by the ID returned by `build`. It verifies
+that each package's SHA-256 was attested by the pinned build workflow, in the expected run and
+from the expected commit on `main`. Provenance cannot catch a compromised package inside Arch's
+own repositories, which would affect Arch's own builds the same way.
+
+`check-set.sh` compares the requested sources and versions with `set.json`, the static Plasma
+Fusion PKGBUILD text and each package's `.PKGINFO`. It checks the metapackage's exact package
+pins and Plasma holds. It requires `--run-url` from the trusted runner context, `image` from the
+workflow checkout's `image.ref`, and an empty `approval` list. The verifier also checks both
+owner-signed tags for a rebuild.
+
+On success, the publisher downloads the same immutable artifact ID from the same run. The
+`repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package
+digests again and signs the packages and database files in a temporary keyring. A trial key
+can sign only a candidate; its public key is published with the set, and its fingerprint
+appears in the signing log and job summary. Rebuilds stop after verification, and the signer
+refuses the live database in either signing mode until live publication is wired up.
+
 ## When something fails
 
 Failures become issues in this repository, labelled `arch-repo`, one per condition: a build that
@@ -152,12 +187,12 @@ rotation and revocation are written here when it is made.
 ## Pins
 
 - `recipes.ref`: the archledger/plasma-fusion commit whose `packaging/arch/` recipes builds use
-  by default.
+  by default. When bumping it, keep `lib/rules.sh` byte-identical to the rules at that commit.
 - `image.ref`: the Arch container image builds start from, by digest. To move it, pull
   `docker.io/library/archlinux:latest`, write `docker.io/library/archlinux@` followed by
   `podman image inspect --format '{{.Digest}}' docker.io/library/archlinux:latest` into it, and
-  open a pull request. An image too old for Arch's current keyring fails the build; this bump is
-  the fix.
+  update the matching verification and publisher container pins in `build.yml`, and open a
+  pull request. An image too old for Arch's current keyring fails the build; this bump is the fix.
 - `keys/never-sign.fpr`: fingerprints that must never sign here, the owner's release key first.
 - `keys/release-signing-key.asc`: the public half of the owner's release key, a copy of
   archledger/plasma-fusion's `.github/release-signing-key.asc`. It never signs here: it only
@@ -170,10 +205,11 @@ rotation and revocation are written here when it is made.
 
 `checks.yml` runs `tests` and `lint` on every pull request and every push to `main`, and
 `commits.yml` runs `DCO and attribution`, archledger/plasma-fusion's commit rules. The `main`
-ruleset requires `tests` and `DCO and attribution`. The tests run in a container:
+ruleset requires `tests` and `DCO and attribution`. The tests run in a container. Set `GH_TOKEN`
+to a token that can read the public recipe used by the rules-copy test:
 
 ```sh
-podman run --rm -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:base sh -c '
+podman run --rm -e GH_TOKEN -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:base sh -c '
   pacman -Syu --noconfirm python python-yaml github-cli git gnupg shellcheck >/dev/null &&
   python -m unittest discover -s tests -v && bash tests/run-shell-tests.sh'
 ```
