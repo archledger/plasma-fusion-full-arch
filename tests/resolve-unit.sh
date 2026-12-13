@@ -33,6 +33,9 @@ fixture_pkg "$E" plasma-workspace 1:6.8.4-1 depend=kwin depend=qt6-declarative g
 fixture_pkg "$E" bluedevil 1:6.9.0-1 group=plasma
 # A provider whose own dependency is gone.
 fixture_pkg "$E" bar 2-1 provides=libbar.so=2-64 depend=libgone.so=1-64
+# Names that [NAME] also has, with other dependencies: extra's twin cannot install, its twin2 can.
+fixture_pkg "$E" twin 1-1 depend=arch-only-missing
+fixture_pkg "$E" twin2 2-1 depend=glibc
 fixture_pkg "$(fixture_dir "$A" extra-testing)" qt6-base 6.12.2-1 depend=glibc
 fixture_mirror "$A"
 A69=$W/arch69
@@ -79,6 +82,18 @@ fixture_db "$W/pinned" pinned
 for sig in live/plasma-fusion-full fresh/c160; do
   echo 'a signature nobody here can check' >"$W/$sig.db.sig"
 done
+
+# full: [NAME]'s own twin (installs) and twin2 (cannot), and a package depending on each.
+fixture_pkg "$W/full" twin 1-1 depend=glibc
+fixture_pkg "$W/full" twin2 2-1 depend=set-only-missing
+fixture_pkg "$W/full" uses-twin 1-1 depend=twin
+fixture_pkg "$W/full" uses-twin2 1-1 depend=twin2
+fixture_db "$W/full" full
+# crafted: dependencies that are not dependency strings but would read as pacman arguments, an
+# option and a repository-qualified target.
+fixture_pkg "$W/crafted" dash-dep 1-1 depend=--dbpath=/x
+fixture_pkg "$W/crafted" slash-dep 1-1 depend=core/glibc
+fixture_db "$W/crafted" crafted
 
 LIVE=(--repo "plasma-fusion-full=file://$W/live" --server-root "file://$A")
 FRESH=(--repo "c160=file://$W/fresh" --server-root "file://$A")
@@ -275,6 +290,74 @@ check_leaves_no_files() {
   [ -z "$left" ] || fail "left $left"
 }
 
+# [NAME] comes before the target's repositories, as users and the candidate trials configure
+# it: pacman takes a dependency's exact name from the first repository that has it, so [NAME]'s
+# twin is the one resolved, whether it installs (twin) or not (twin2).
+check_puts_the_extra_repository_first() {
+  run first --target extra --repo "full=file://$W/full" --server-root "file://$A" uses-twin
+  expect first 0 ok || return 0
+  run first2 --target extra --repo "full=file://$W/full" --server-root "file://$A" uses-twin2
+  expect first2 0 'unsatisfied set-only-missing'
+}
+
+# A logging pacman, first on PATH: it writes each call's arguments, one per line, to a new file
+# in $LOG and runs the real pacman.
+LOGBIN=$W/logbin
+mkdir -p "$LOGBIN"
+cat >"$LOGBIN/pacman" <<'SH'
+#!/bin/bash
+# The tests' logging pacman: records the arguments, then runs the real one.
+set -euo pipefail
+printf '%s\n' "$@" >"$(mktemp "$LOG/call.XXXXXX")"
+exec /usr/bin/pacman "$@"
+SH
+chmod 755 "$LOGBIN/pacman"
+# run_logged TAG ARGS...: run TAG ARGS with the logging pacman, its calls in $W/log-TAG.
+run_logged() {
+  local tag=$1
+  shift
+  mkdir "$W/log-$tag"
+  RC=0
+  LOG=$W/log-$tag PATH=$LOGBIN:$PATH bash "$RESOLVE" "$@" >"$W/$tag.out" 2>"$W/$tag.err" ||
+    RC=$?
+}
+
+# Every target reaches pacman after "--", so none can read as an option.
+check_passes_targets_after_double_dash() {
+  local f n=0 sp=0 sat=0
+  local -a args
+  [ "$(LOG=x PATH=$LOGBIN:$PATH command -v pacman)" = "$LOGBIN/pacman" ] &&
+    [ -x "$LOGBIN/pacman" ] || { fail "the logging pacman is not the one on PATH"; return 0; }
+  run_logged dashes --target extra "${LIVE[@]}" plasma-fusion-full
+  expect dashes 0 'unsatisfied qt6-base=6.12.0' 'unsatisfied qt6-declarative=6.12.0' || return 0
+  for f in "$W"/log-dashes/call.*; do
+    n=$((n + 1))
+    mapfile -t args <"$f"
+    case " ${args[*]} " in
+      *" -Sp "*) sp=$((sp + 1)) ;;
+      *" -Sddp "*) sat=$((sat + 1)) ;;
+      *) continue ;;
+    esac
+    [ "${args[-2]}" = -- ] || fail "a call without -- before its target: ${args[*]}"
+  done
+  [ "$sp" = 1 ] && [ "$sat" -ge 2 ] || fail "logged $n calls, $sp -Sp and $sat -Sddp"
+}
+
+# A dependency pacman reports that is not a dependency string (arch_repo/versions.py parse_dep)
+# exits 3 before it reaches pacman: no call receives it.
+check_refuses_a_crafted_dependency() {
+  local pkg dep
+  for pkg in dash-dep slash-dep; do
+    [ "$pkg" = dash-dep ] && dep=--dbpath=/x || dep=core/glibc
+    run_logged "$pkg" --target extra --repo "crafted=file://$W/crafted" \
+      --server-root "file://$A" "$pkg"
+    expect "$pkg" 3 || continue
+    grep -qF -- "$dep" "$W/$pkg.err" || fail "$pkg: the message does not name $dep"
+    ! grep -rqxF -- "$dep" "$W/log-$pkg" || fail "$pkg: pacman was given $dep"
+    ls "$W/log-$pkg"/call.* >/dev/null 2>&1 || fail "$pkg: no pacman call logged"
+  done
+}
+
 # A fake pacman, first on PATH: -Sp and -Sddp print what $FAKE scripts, everything else (-Sy)
 # runs the real pacman. Each FAKE run uses the c160 fixtures, so only the scripted output varies.
 FAKEBIN=$W/fakebin
@@ -392,7 +475,9 @@ CHECKS=(check_resolves_ok check_qt_move_reports_only_the_qt_pins
   check_reports_a_series_move check_uses_the_targets_repositories
   check_print_mode_skips_conflicts check_missing_package_exits_3
   check_unreachable_server_exits_3 check_bad_arguments_exit_3 check_needs_root
-  check_leaves_no_files check_refuses_unexpected_output check_leaves_the_system_pacman_alone)
+  check_leaves_no_files check_refuses_unexpected_output check_puts_the_extra_repository_first
+  check_passes_targets_after_double_dash check_refuses_a_crafted_dependency
+  check_leaves_the_system_pacman_alone)
 for c in "${CHECKS[@]}"; do
   CURRENT=$c before=${#FAILED[@]}
   "$c" || true # a check reports through fail; its status is not the verdict

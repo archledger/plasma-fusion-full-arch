@@ -7,10 +7,11 @@
 #
 #   bin/resolve.sh --target extra|testing|kde-unstable --repo NAME=URL [--server-root URL] PKG
 #
-# In a throwaway root and dbpath (lib/arch-probe.sh), with the target's Arch repositories from
-# bin/repos.sh at SERVER_ROOT/$repo/os/$arch (default https://fastly.mirror.pkgbuild.com), then
-# [NAME] at URL with SigLevel = Never (this only resolves: nothing is downloaded or installed),
-# it runs pacman -Sy, then pacman -Sp --print-format '%n %v' PKG, and prints either
+# In a throwaway root and dbpath (lib/arch-probe.sh), with [NAME] at URL first, with
+# SigLevel = Never (this only resolves: nothing is downloaded or installed), then the target's
+# Arch repositories from bin/repos.sh at SERVER_ROOT/$repo/os/$arch (default
+# https://fastly.mirror.pkgbuild.com), it runs pacman -Sy, then
+# pacman -Sp --print-format '%n %v' -- PKG, and prints either
 #
 #   ok                PKG resolves, and pacman's list names it; or
 #   unsatisfied DEP   one line per dependency pacman cannot satisfy, DEP as pacman writes it
@@ -22,6 +23,11 @@
 # NAME is a section name ([A-Za-z0-9][A-Za-z0-9._-]*), not local, options or a repository
 # repos.sh writes, and pacman reads its database at URL/NAME.db. URL and SERVER_ROOT are https://
 # or file:// URLs, without whitespace or "#".
+#
+# [NAME] comes first, as users and the candidate trials configure the full profile's repository
+# (a one-transaction KWin replacement needs it there): pacman takes a dependency's exact name from
+# the first repository that has it, so where [NAME] and Arch both have a package of one name,
+# [NAME]'s is the one resolved.
 #
 # Dependencies only. pacman's print operations skip its conflict checks: pacman 7.1.0 sets
 # ALPM_TRANS_FLAG_NOCONFLICTS for every --print operation (src/pacman/pacman.c:1292-1298, "set up
@@ -36,10 +42,19 @@
 # is dropped when pacman's own satisfier for D, pacman -Sddp --print-format '%n' D on the same
 # root (the satisfier search the resolution used), is a package that has a message of its own. A
 # dependency nothing satisfies is kept. A repeated DEP is printed once, in pacman's order; when
-# nothing would be left, the script exits 3.
+# nothing would be left, the script exits 3. Each DEP must be a dependency string
+# (arch_repo/versions.py parse_dep: NAME, or NAME OP VERSION) before it reaches pacman, after
+# "--"; anything else, such as an option-like "--dbpath=/x" or a repository-qualified
+# "core/glibc", exits 3.
+#
+# For an unversioned D that no package satisfies, pacman -Sddp falls back to a group of that name
+# (src/pacman/sync.c, process_target), which dependency resolution never does. A group of several
+# members prints several names and exits 3; a group of one member whose own dependencies failed
+# would drop D as if it were a consequence of that member's failure.
 set -Eeuo pipefail
+top=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source=lib/arch-probe.sh
-source "$(dirname "$0")/../lib/arch-probe.sh"
+source "$top/lib/arch-probe.sh"
 trap 'probe_fail "failed at line $LINENO"' ERR
 
 usage='usage: resolve.sh --target TARGET --repo NAME=URL [--server-root URL] PKG'
@@ -83,11 +98,21 @@ dir=$(mktemp -d) || probe_fail "cannot create a temporary directory"
 trap 'rm -rf -- "$dir"' EXIT
 probe_setup "$dir" "$target" "$root"
 conf=$dir/pacman.conf
-printf '\n[%s]\nSigLevel = Never\nServer = %s\n' "$name" "$url" >>"$conf"
+# [NAME] before the first repository section repos.sh wrote.
+SECTION=$(printf '[%s]\nSigLevel = Never\nServer = %s\n' "$name" "$url") awk '
+  !done && /^[ \t]*\[[^]]*\][ \t]*$/ && !/^[ \t]*\[options\][ \t]*$/ {
+    print ENVIRON["SECTION"]; print ""; done = 1
+  }
+  { print }
+  END { exit !done }' "$conf" >"$conf.new" || probe_fail "no repository section in $conf"
+mv "$conf.new" "$conf"
+[ "$(pacman-conf -c "$conf" --repo-list | sed -n 1p)" = "$name" ] ||
+  probe_fail "[$name] is not the first repository of $conf"
 probe_sync "$conf"
 
 rc=0
-probe_pacman "$conf" -Sp --print-format '%n %v' "$pkg" >"$dir/sp.out" 2>"$dir/sp.err" || rc=$?
+probe_pacman "$conf" -Sp --print-format '%n %v' -- "$pkg" >"$dir/sp.out" 2>"$dir/sp.err" ||
+  rc=$?
 deps_error='error: failed to prepare transaction (could not satisfy dependencies)'
 deps=() requirers=()
 case $rc in
@@ -117,6 +142,19 @@ case $rc in
   *) probe_fail "pacman -Sp $pkg exited $rc: $(cat "$dir/sp.err")" ;;
 esac
 
+# Each DEP is a dependency string before any reaches pacman.
+PYTHONPATH=$top python -P -c '
+import sys
+
+from arch_repo.versions import parse_dep
+
+for d in sys.argv[1:]:
+    try:
+        parse_dep(d)
+    except ValueError:
+        sys.exit(f"pacman -Sp names {d!r}, which is not a dependency")
+' "${deps[@]}" 2>"$dir/deps.err" || probe_fail "$(cat "$dir/deps.err")"
+
 # The packages that failed on their own dependencies, and pacman's satisfier of each DEP ("" for
 # none).
 declare -A failed=() satisfier=()
@@ -124,7 +162,8 @@ for p in "${requirers[@]}"; do failed[$p]=1; done
 for d in "${deps[@]}"; do
   [ -z "${satisfier[$d]+x}" ] || continue
   rc=0
-  probe_pacman "$conf" -Sddp --print-format '%n' "$d" >"$dir/sat.out" 2>"$dir/sat.err" || rc=$?
+  probe_pacman "$conf" -Sddp --print-format '%n' -- "$d" >"$dir/sat.out" 2>"$dir/sat.err" ||
+    rc=$?
   if [ "$rc" = 0 ] && [ ! -s "$dir/sat.err" ] && [ "$(wc -l <"$dir/sat.out")" = 1 ] &&
     probe_name_ok "$(cat "$dir/sat.out")"; then
     satisfier[$d]=$(cat "$dir/sat.out")

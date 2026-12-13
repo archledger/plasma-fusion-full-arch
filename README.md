@@ -209,15 +209,20 @@ repositories in `bin/repos.sh`'s order, served from `--server-root`
 (default `https://fastly.mirror.pkgbuild.com`, as `$repo/os/$arch`). `pacman -Sy` needs root, so
 the probes run as root in a container. Any failure exits 3 and prints nothing on stdout.
 
-- `bin/resolve.sh --target T --repo NAME=URL [--server-root URL] PKG` adds `[NAME]` at URL
-  with `SigLevel = Never`: it only resolves, and installs nothing. It runs `pacman -Sy`, then
-  `pacman -Sp --print-format '%n %v' PKG`.
+- `bin/resolve.sh --target T --repo NAME=URL [--server-root URL] PKG` puts `[NAME]` at URL
+  first, with `SigLevel = Never`: it only resolves, and installs nothing. It runs `pacman -Sy`,
+  then `pacman -Sp --print-format '%n %v' -- PKG`.
+  - The target's repositories follow `[NAME]`. Users and the candidate trials configure the
+    full profile's repository the same way: pacman takes an exact package name from the first
+    repository that has it.
   - It prints `ok`, or one `unsatisfied DEP` line per root cause, with DEP exactly as pacman
     writes it.
   - When a package fails on its own dependencies, pacman also reports every dependency on that
     package. Such a line is dropped when pacman's satisfier for it, from
-    `pacman -Sddp --print-format '%n' DEP`, has failures of its own. A Qt move then reads as its
-    Qt pins alone, and a set package missing from the database is still reported.
+    `pacman -Sddp --print-format '%n' -- DEP`, has failures of its own. A Qt move then reads as
+    its Qt pins alone, and a set package missing from the database is still reported.
+  - Each DEP must be a dependency string (`arch_repo/versions.py` `parse_dep`) before pacman
+    sees it. A name such as `--dbpath=/x` or `core/glibc` exits 3.
   - It confirms dependencies only. pacman 7.1's print mode skips its conflict checks
     (`src/pacman/pacman.c:1292-1298` sets `ALPM_TRANS_FLAG_NOCONFLICTS`; `lib/libalpm/sync.c:509`
     checks conflicts only without it). An empty root has nothing installed to conflict with.
