@@ -62,12 +62,13 @@ def parse_dep(text: str) -> Dep:
 
 
 def classify(unsatisfied: list[str], pins: dict) -> Literal["qt", "series", "other"]:
-    """The class of a move in Arch, from what pacman reports for a set (resolve.sh).
+    """The class of a move in Arch, from the unsatisfied dependencies resolve.sh reports for a set.
 
     "series" when any entry bounds (<, <=, > or >=) a held Plasma package: plasma_deps,
-    plasma_held_depends or plasma_held_conflicts. A held conflict arrives as its NAME>=E:MAX
-    string. Else "qt" when every entry is an = pin on a Qt module (qt_modules). Else "other",
-    which also covers an entry that is not a dependency string.
+    plasma_held_depends or plasma_held_conflicts. resolve.sh reports dependencies only (pacman's
+    print mode skips conflict checks); a held conflict, passed in, is its NAME>=E:MAX string.
+    Else "qt" when every entry is an = pin on a Qt module (qt_modules). Else "other", which also
+    covers an entry that is not a dependency string.
     """
     if not unsatisfied:
         raise ValueError("nothing unsatisfied to classify")

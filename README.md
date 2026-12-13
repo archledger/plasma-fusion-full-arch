@@ -200,6 +200,36 @@ uploaded packages, signatures, records and snapshots before replacing the databa
 then checks those aliases before advancing `current`. It verifies the entire upload before
 pruning. A throwaway set cannot be promoted by adding a record later.
 
+## Asking Arch
+
+Two probes ask Arch's repositories what a set needs. Publication and the watch use their
+answers. Each probe runs pacman in a throwaway root with its own `pacman.conf`, never the
+system's configuration, databases or keyring. The configuration enables the target's Arch
+repositories in `bin/repos.sh`'s order, served from `--server-root`
+(default `https://fastly.mirror.pkgbuild.com`, as `$repo/os/$arch`). `pacman -Sy` needs root, so
+the probes run as root in a container. Any failure exits 3 and prints nothing on stdout.
+
+- `bin/resolve.sh --target T --repo NAME=URL [--server-root URL] PKG` adds `[NAME]` at URL
+  with `SigLevel = Never`: it only resolves, and installs nothing. It runs `pacman -Sy`, then
+  `pacman -Sp --print-format '%n %v' PKG`.
+  - It prints `ok`, or one `unsatisfied DEP` line per root cause, with DEP exactly as pacman
+    writes it.
+  - When a package fails on its own dependencies, pacman also reports every dependency on that
+    package. Such a line is dropped when pacman's satisfier for it, from
+    `pacman -Sddp --print-format '%n' DEP`, has failures of its own. A Qt move then reads as its
+    Qt pins alone, and a set package missing from the database is still reported.
+  - It confirms dependencies only. pacman 7.1's print mode skips its conflict checks
+    (`src/pacman/pacman.c:1292-1298` sets `ALPM_TRANS_FLAG_NOCONFLICTS`; `lib/libalpm/sync.c:509`
+    checks conflicts only without it). An empty root has nothing installed to conflict with.
+    Any line it does not expect, a conflict included, exits 3.
+- `bin/arch-versions.sh --target T [--allow-missing] [--server-root URL] NAME...` prints
+  `NAME VERSION` for each name, in the order given. It reads `pacman -Sl` and takes the package
+  named exactly NAME in the first repository of the target that has it. Neither provides nor
+  groups count. VERSION is upstream: the epoch is kept and the pkgrel dropped, so `1:6.8.4-2`
+  becomes `1:6.8.4`.
+  - A missing name exits 3. With `--allow-missing` it prints `NAME -` instead.
+  - It refuses a name asked for twice and a malformed or duplicate listing.
+
 ## When something fails
 
 Failures become issues in this repository, labelled `arch-repo`, one per condition: a build that
@@ -274,6 +304,10 @@ podman run --rm -e GH_TOKEN -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:
   pacman -Syu --noconfirm python python-yaml github-cli git gnupg shellcheck >/dev/null &&
   python -m unittest discover -s tests -v && bash tests/run-shell-tests.sh'
 ```
+
+The probes' tests (`tests/resolve-unit.sh`, `tests/arch-versions-unit.sh`) need no network.
+They build small pacman repositories with `repo-add` and serve them from `file://` URLs. They
+run the container's real pacman as root, as the container does by default.
 
 Every commit is signed and carries exactly one trailer, its author's `Signed-off-by`
 (`git commit -s`).

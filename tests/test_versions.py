@@ -68,7 +68,7 @@ class ClassifyTest(unittest.TestCase):
         self.check(["plasma-desktop<6.8.80"], "series")
         self.check(["systemsettings<6.8.80"], "series")
         self.check(["layer-shell-qt>=6.8.0"], "series")
-        # Held conflicts, as resolve.sh reports them.
+        # Held conflicts, as NAME>=E:MAX strings (resolve.sh reports dependencies only).
         self.check(["plasma-nm>=6.8.80"], "series")
         self.check(["bluedevil>=1:6.8.80"], "series")
         # Not a group member, a soname, and a soname beside a Qt pin.
