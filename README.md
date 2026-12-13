@@ -86,6 +86,64 @@ A failed upload can leave an empty `starter` asset. The publisher never uses or 
 deletes it. If it occupies an alias the fresh set needs, a maintainer must inspect the failed
 asset before recovery. Package assets without a verified archived manifest are left in place.
 
+### Publishing a live set
+
+`bin/publish-live.sh --repo OWNER/NAME --keys-dir DIR [--first] OUTDIR` publishes the output of
+`sign-set.sh --db plasma-fusion-full` as the release `live-<R>`, titled `Plasma Fusion full
+profile, set <R>`, with notes naming the sources, Qt, Plasma and the series bounds. Before it
+changes anything it checks:
+
+- OUTDIR holds exactly the set's packages and their `.sig` files, `plasma-fusion-full.db`,
+  `.db.sig`, `.files`, `.files.sig` and `set.json`. The set is a repository-key set; a candidate
+  must also record its approval. Each package has its `set.json` digest, and both databases
+  list exactly those files and digests.
+- Each signature is one good binary signature by the primary key that `FINGERPRINT` in DIR
+  pins, which `plasma-fusion-full-arch.asc` in DIR must be. Expired, revoked, bad or extra
+  signatures fail.
+- R is greater than every published `live-<N>`, and the newest of them, P, is GitHub's latest
+  release. Without a live release only `--first` publishes, and only when no other release is
+  latest. A `live-<N>` prerelease stops it.
+- P's `set.json` describes set P, and P's signed database lists exactly its packages. Each of
+  P's packages has that digest and a good signature.
+
+The release starts as a draft holding the set's files, `plasma-fusion-full-arch.asc`, and P's
+packages and signatures. A client that read P's database just before the switch still finds
+those packages under `releases/latest/download`. The publisher reads every asset of the draft
+back by its ID and compares the bytes, since GitHub's `digest` field may be null. Only then does
+it run `gh release edit live-<R> --draft=false --latest`. GitHub never makes a draft or a
+prerelease latest, so the `candidates` prerelease cannot become latest.
+
+It then downloads `releases/latest/download/set.json` with curl, up to 5 times 10 seconds apart,
+and compares it with the published `set.json`. Finally it keeps the newest 10 live releases by
+set number and deletes older ones with `gh release delete live-<N> --cleanup-tag --yes`. It never
+deletes `candidates`, drafts or other names. It also keeps a live release whose tag a draft
+shares, because gh looks a tag up among drafts and published releases alike.
+
+Exit codes: 2 for a refusal or failure before publishing, or a failed pruning after it, which
+the message says; 5 when the draft's names or bytes differ from the expected list; 6 when latest
+does not serve the set after publishing. Tests shorten the wait with `PUBLISH_LIVE_INTERVAL`
+(whole seconds); the workflow does not set it.
+
+### Recovering a live publication
+
+- Exit 2 before publishing leaves every live release as it was. An interrupted run can leave
+  the draft `live-<R>`. Rerunning with the same signed output resumes it: it keeps the assets
+  that match exactly, uploads the rest and publishes. After a failed
+  `gh release edit`, the publisher reads the release: a draft exits 2 and resumes the same way,
+  and a published release goes on to the latest check.
+- Exit 5 leaves the draft unpublished. A draft with an unexpected, incomplete or different
+  asset, another title or another target is never reused. Inspect it, delete it
+  (`gh release delete live-<R>`; a draft has no tag yet) and rerun. Two drafts that could be
+  `live-<R>` stop the publisher until a maintainer removes one.
+- Exit 6: `live-<R>` is published and marked latest, but the download did not return its
+  `set.json`, perhaps through a slow CDN or another release marked latest. Nothing is rolled back
+  or pruned. Check `gh api repos/OWNER/NAME/releases/latest` and the download again. If the
+  release itself is wrong, the owner decides on a rollback, for example
+  `gh release edit live-<P> --latest`; `live-<P>` still holds P's database and packages.
+- A failed deletion while pruning exits 2 after a verified publication, and the next
+  publication prunes again. If gh deleted a release but not its tag, the tag stays for a
+  maintainer.
+
 ## Sets
 
 A set is one build of the nine packages. All of them carry the same `pkgrel`, R, which is the
@@ -271,7 +329,9 @@ the old environment secret and generate a replacement in a clean checkout with t
 files removed. Preserve the old public key and certificate separately. Update both public keys
 and both fingerprint pins together in reviewed changes. Verify a fresh candidate in a clean
 guest before resuming distribution. Users must verify the new fingerprint independently and
-replace their old trust entry before updating.
+replace their old trust entry before updating. `publish-live.sh` checks the previous live set's
+signatures with the current pin, so it refuses to carry a set the old key signed. How the first
+live set after a rotation is published is still to be decided.
 
 **Revocation.** If the key is lost or compromised, stop signing, remove the environment secret
 and warn users to disable the repository. In an isolated keyring import the old public key,
@@ -313,6 +373,8 @@ podman run --rm -e GH_TOKEN -v "$PWD:/r:ro,z" -w /r docker.io/library/archlinux:
 The probes' tests (`tests/resolve-unit.sh`, `tests/arch-versions-unit.sh`) need no network.
 They build small pacman repositories with `repo-add` and serve them from `file://` URLs. They
 run the container's real pacman as root, as the container does by default.
+`tests/publish-live-unit.sh` runs the live publisher against a fake `gh` that keeps releases in
+a directory and a fake `curl`, with disposable keys and the real gpg.
 
 Every commit is signed and carries exactly one trailer, its author's `Signed-off-by`
 (`git commit -s`).
