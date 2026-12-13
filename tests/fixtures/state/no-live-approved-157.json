@@ -1,0 +1,131 @@
+{
+  "about": [
+    "No live set. Candidate 157 (set-157.json) is approved as a first set: both owner tags,",
+    "all three Arch results for 157 and both Fedora results. Its artifact is available, it",
+    "resolves, and [extra] has what it links. The owner has not selected it (first_promote)."
+  ],
+  "now": "2026-12-13T12:00:00Z",
+  "live": null,
+  "live_previous": null,
+  "candidates": [
+    "set-157.json"
+  ],
+  "current": {
+    "plasma-fusion-full-candidates": 157
+  },
+  "binding_errors": {},
+  "acknowledged": [],
+  "artifact_ok": {
+    "157": true
+  },
+  "live_resolution": null,
+  "candidate_resolution": {
+    "157": {
+      "ok": true,
+      "unsatisfied": []
+    }
+  },
+  "first_promote": null,
+  "records_table": {
+    "9ab68237adc08a2e845ab874a3b7aa580deada5c": "records.tsv"
+  },
+  "extra_versions": {
+    "gcc-libs": "16.2.1+r23+gd564253eb6c8",
+    "glibc": "2.44+r95+ga19add984c22",
+    "kconfig": "6.32.0",
+    "kcoreaddons": "6.32.0",
+    "kdecoration": "6.8.4",
+    "ki18n": "6.32.0",
+    "kio": "6.32.0",
+    "libdisplay-info": "0.3.0",
+    "libei": "1.6.0",
+    "libepoxy": "1.5.10",
+    "libinput": "1.32.0",
+    "libplasma": "6.8.4",
+    "libxkbcommon": "1.13.3",
+    "plasma-activities": "6.8.4",
+    "plasma-workspace": "6.8.4",
+    "qt6-5compat": "6.12.1",
+    "qt6-base": "6.12.1",
+    "qt6-declarative": "6.12.1",
+    "qt6-multimedia": "6.12.1",
+    "qt6-svg": "6.12.1",
+    "qt6-tools": "6.12.1",
+    "tesseract": "5.5.5",
+    "wayland": "1.26.0"
+  },
+  "testing_versions": {},
+  "statuses": [
+    {
+      "repo": "archledger/kwin",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-12T12:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-12T12:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "9ab68237adc08a2e845ab874a3b7aa580deada5c",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-12T12:00:00Z"
+    },
+    {
+      "repo": "archledger/kwin",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "context": "full-profile/fedora",
+      "state": "success",
+      "description": null,
+      "target_url": null,
+      "created_at": "2026-12-12T12:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "context": "full-profile/fedora",
+      "state": "success",
+      "description": null,
+      "target_url": null,
+      "created_at": "2026-12-12T12:00:00Z"
+    }
+  ],
+  "tags": [
+    {
+      "repo": "archledger/kwin",
+      "tag": "v6.8.4-pf1",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "ok": true,
+      "reason": "tag v6.8.4-pf1 is on the commit and signed by the owner"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "tag": "v0.9.1",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "ok": true,
+      "reason": "tag v0.9.1 is on the commit and signed by the owner"
+    }
+  ],
+  "branches": [],
+  "discovery_floor": "6.8.4.pf1",
+  "pf_release": {
+    "repo": "archledger/plasma-fusion",
+    "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+    "tag": "v0.9.1"
+  },
+  "runs": [],
+  "recipes_ref": "9ab68237adc08a2e845ab874a3b7aa580deada5c",
+  "open_reports": []
+}

@@ -146,7 +146,10 @@ RUNNER_TOKEN = re.compile(r"ACTIONS_|GITHUB_TOKEN|\*")
 # A name read from a variable cannot be checked, so it is refused too.
 COMPUTED_NAME = re.compile(r"[$`]")
 RUN_NAME_PARTS = ("inputs.recipes_commit || 'default'", "inputs.expect || '-'",
-                  "inputs.signing")
+                  "inputs.signing", "inputs.kwin_tag || '-'", "inputs.pf_tag || '-'",
+                  "inputs.live_set || '-'")
+# An expression of build.yml's run-name: an input, or an input with the text used when it is empty.
+RUN_NAME_VALUE = re.compile(r"inputs\.([a-z_]+)(?: \|\| '([^']*)')?")
 
 
 class Workflow(NamedTuple):
@@ -691,6 +694,33 @@ def check_run_name(workflows, expected=None):
     return set(), [f"{BUILD_WORKFLOW} is missing"]
 
 
+def dispatch_inputs(doc: dict) -> dict:
+    return doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]
+
+
+def run_name(inputs: dict[str, str]) -> str:
+    """build.yml's run-name as GitHub writes it for a dispatch with INPUTS (test_decide reads
+    it back). An input not sent has its default, and `X || 'text'` is text when X is empty. The
+    test fails on an expression of another form, an unknown input or a missing required one,
+    which GitHub refuses."""
+    doc = next(wf.doc for wf in load_workflows() if wf.name == BUILD_WORKFLOW)
+    declared = dispatch_inputs(doc)
+    if set(inputs) - set(declared):
+        raise AssertionError(f"build.yml has no input {sorted(set(inputs) - set(declared))}")
+    missing = [k for k, v in declared.items() if v.get("required") and k not in inputs]
+    if missing:
+        raise AssertionError(f"GitHub refuses a dispatch without {missing}")
+
+    def value(m: re.Match) -> str:
+        found = RUN_NAME_VALUE.fullmatch(normalised(m.group(1)))
+        if found is None or found[1] not in declared:
+            raise AssertionError(f"the test cannot evaluate ${{{{ {m.group(1)} }}}}")
+        text = inputs.get(found[1], declared[found[1]].get("default", ""))
+        return text or found[2] or ""
+
+    return EXPRESSION.sub(value, str(doc["run-name"]))
+
+
 def show(test: str, examined) -> None:
     names = ", ".join(wf if job == "*" else f"{wf}:{job}" for wf, job in sorted(examined))
     names = names or "none"
@@ -776,6 +806,38 @@ class WorkflowTest(unittest.TestCase):
             filters = set(on["pull_request"] or {})
             self.assertEqual(filters & {"paths", "paths-ignore", "branches", "branches-ignore",
                                         "types"}, set(), file)
+
+
+class RunNameTest(unittest.TestCase):
+    """The run's name is the whole request, which the watch reads back (Task 11, R18, rule 9)."""
+
+    def setUp(self):
+        self.doc = next(wf.doc for wf in load_workflows() if wf.name == BUILD_WORKFLOW)
+        self.declared = dispatch_inputs(self.doc)
+
+    def test_run_name_names_every_input_once(self):
+        names = [m[1] for m in (RUN_NAME_VALUE.fullmatch(normalised(e))
+                                for e in EXPRESSION.findall(str(self.doc["run-name"]))) if m]
+        self.assertEqual(len(names), len(EXPRESSION.findall(str(self.doc["run-name"]))))
+        self.assertEqual(sorted(names), sorted(self.declared))
+
+    def test_unsent_and_blank_inputs_read_alike(self):
+        # GitHub omits an unsent input whose default is "" (R26). Each optional input renders as
+        # its placeholder either way, so the title's words stay single-spaced and in place.
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        required = dict(kind="candidate", target="testing", signing="repo",
+                        kwin_tag="v6.8.5-pf1", kwin_commit=sha, pf_commit=sha)
+        self.assertEqual(set(required), {k for k, v in self.declared.items()
+                                         if v.get("required")})
+        title = run_name(required)
+        self.assertEqual(title, f"candidate testing repo kwin v6.8.5-pf1 {sha} pf - {sha} "
+                                "recipes default live - expect -")
+        optional = sorted(set(self.declared) - set(required))
+        self.assertEqual(optional, ["expect", "live_set", "pf_tag", "recipes_commit"])
+        for name in optional:
+            with self.subTest(name):
+                self.assertEqual(self.declared[name].get("default"), "")
+                self.assertEqual(run_name(required | {name: ""}), title)
 
 
 # Running a job's steps as GitHub runs them, for the rebuild path's ordering test.
@@ -1838,7 +1900,9 @@ GOOD_BUILD = f"""\
 name: build
 run-name: >-
   ${{{{ inputs.kind }}}} ${{{{ inputs.target }}}} ${{{{ inputs.signing }}}}
-  recipes ${{{{ inputs.recipes_commit || 'default' }}}} expect ${{{{ inputs.expect || '-' }}}}
+  kwin ${{{{ inputs.kwin_tag || '-' }}}} pf ${{{{ inputs.pf_tag || '-' }}}}
+  recipes ${{{{ inputs.recipes_commit || 'default' }}}} live ${{{{ inputs.live_set || '-' }}}}
+  expect ${{{{ inputs.expect || '-' }}}}
 on: workflow_dispatch
 permissions:
   contents: read
@@ -2008,6 +2072,11 @@ BUILD_BREAKS = [
      "inputs.recipes_commit", {"run-name"}),
     ("expect without its default", "inputs.expect || '-'", "inputs.expect", {"run-name"}),
     ("no signing in the run's name", " ${{ inputs.signing }}", "", {"run-name"}),
+    ("kwin_tag without its default", "inputs.kwin_tag || '-'", "inputs.kwin_tag", {"run-name"}),
+    ("pf_tag without its default", "inputs.pf_tag || '-'", "inputs.pf_tag", {"run-name"}),
+    ("no pf_tag in the run's name", " pf ${{ inputs.pf_tag || '-' }}", "", {"run-name"}),
+    ("live_set without its default", "inputs.live_set || '-'", "inputs.live_set",
+     {"run-name"}),
     ("the build job renamed", "  build:\n", "  compile:\n",
      {"image", "env", "mounts", "guard", "attestation", "artifact"}),
     ("the attest job renamed", "  attest:\n", "  verify:\n", {"guard", "attestation"}),

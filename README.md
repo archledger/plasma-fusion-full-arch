@@ -241,6 +241,19 @@ gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
   -f recipes_commit=<live's> -f expect='<each live Qt module>=<its [extra] version>'
 ```
 
+The run's name is the whole request, one line (wrapped here), and the watch reads it back to find
+a build already asked for (`arch_repo/decide.py`):
+
+```text
+<kind> <target> <signing> kwin <kwin_tag> <kwin_commit> pf <pf_tag> <pf_commit>
+recipes <recipes_commit> live <live_set> expect <expect>
+```
+
+An empty tag, `live_set` or `expect` is written `-`, and an empty `recipes_commit` is written
+`default`, which the watch reads as `recipes.ref`. A run matches a request only when every input
+does. Other tags at the same commits, a blank `pf_tag` or a rebuild of another live set make
+another request.
+
 ## Building a set
 
 `build.yml`'s `build` job builds fork CI's Arch image, archledger/kwin's

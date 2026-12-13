@@ -1,0 +1,261 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The decide tests' states: tests/state_fixture.py and the base states in tests/fixtures/state.
+
+Run from the top directory: python -m unittest discover -s tests -v (vercmp comes with pacman).
+"""
+
+import json
+import tempfile
+import unittest
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from arch_repo.decide import Resolution, WatchState
+from arch_repo.livegate import ARCH_LANE
+from arch_repo.manifest import (
+    DB_CANDIDATES, Approval, LinkGaps, Source, link_gaps, load, load_records, same_sources,
+    stale_records,
+)
+from arch_repo.promote import WINDOW, required
+from arch_repo.versions import vercmp
+from state_fixture import FIXTURES, load_state, state_of
+
+NOW = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
+SET_157 = load((FIXTURES / "set-157.json").read_text())
+
+
+def names_asked_of_extra(state: WatchState, *sets) -> set[str]:
+    """What gather asks [extra] for, for these sets: plasma-workspace, the Qt modules, what each
+    set links and the packages of its exact and ignore rows."""
+    names = {"plasma-workspace"}
+    for s in sets:
+        rows = state.records_table[s.sources.recipes.commit]
+        names |= {*s.pins["qt_modules"], *s.linked,
+                  *(row.package for row in rows if row.mode in ("exact", "ignore"))}
+    return names
+
+
+def minimal() -> dict:
+    """The JSON of a state with nothing in it but a live set."""
+    return dict(now="2026-12-13T12:00:00Z", live="set-157.json", live_previous=None,
+                candidates=[], current={}, binding_errors={}, acknowledged=[], artifact_ok={},
+                live_resolution={"ok": True, "unsatisfied": []}, candidate_resolution={},
+                first_promote=None, records_table={}, extra_versions={}, testing_versions={},
+                statuses=[], tags=[], branches=[], discovery_floor=None,
+                pf_release={"repo": "archledger/plasma-fusion", "commit": "a" * 40,
+                            "tag": "v0.9.1"},
+                runs=[], recipes_ref="9ab68237adc08a2e845ab874a3b7aa580deada5c",
+                open_reports=[])
+
+
+class BaseStateTest(unittest.TestCase):
+    def assert_approved(self, state: WatchState, c, live):
+        """Both owner tags verified on C's commits, and exactly the fresh successes rule 1 and
+        promote.sh require of C against LIVE (Task 10's required(), A4)."""
+        for source in (c.sources.kwin, c.sources.plasma_fusion):
+            self.assertTrue(state.tags[source.repo, source.tag, source.commit].ok)
+        needed = required(c, live, fork_update=False)
+        self.assertLessEqual(needed.keys(), state.statuses.keys())
+        for key, description in needed.items():
+            status = state.statuses[key]
+            self.assertEqual(status.state, "success", key)
+            if description is not None:
+                self.assertEqual(status.description, description, key)
+            created = datetime.strptime(status.created_at, "%Y-%m-%dT%H:%M:%SZ")
+            age = state.now - created.replace(tzinfo=timezone.utc)
+            self.assertTrue(timedelta(0) <= age < WINDOW, key)
+
+    def test_no_live_with_an_approved_candidate_at_157(self):
+        s = load_state("no-live-approved-157")
+        self.assertEqual(s.now, NOW)
+        self.assertIsNone(s.live)
+        self.assertIsNone(s.live_previous)
+        self.assertIsNone(s.live_resolution)
+        self.assertIsNone(s.first_promote)  # the owner has not selected it
+        self.assertEqual(s.candidates, {157: SET_157})
+        c = s.candidates[157]
+        self.assertEqual((c.signing, c.kind), ("repo", "candidate"))
+        self.assertEqual(s.current, {DB_CANDIDATES: 157})
+        self.assertEqual(s.artifact_ok, {157: True})
+        self.assertEqual(s.candidate_resolution, {157: Resolution(True, [])})
+        self.assertEqual((s.binding_errors, s.acknowledged), ({}, set()))
+        # Otherwise ready: [extra] has every name gather asks for, at what C links, with
+        # plasma-workspace at C's Plasma and no stale record; no testing probe without live.
+        table = s.records_table[c.sources.recipes.commit]
+        self.assertEqual(table, load_records((FIXTURES / "records.tsv").read_text()))
+        self.assertEqual(set(s.extra_versions), names_asked_of_extra(s, c))
+        self.assertEqual(link_gaps(c, s.extra_versions), LinkGaps([], []))
+        self.assertEqual(vercmp(c.pins["plasma"], s.extra_versions["plasma-workspace"]), 0)
+        self.assertEqual(stale_records(c, table, s.extra_versions), [])
+        self.assertEqual(s.testing_versions, {})
+        # Approved as a first set: all three Arch results for 157 and both Fedora results.
+        self.assertEqual(len(s.statuses), 5)
+        self.assert_approved(s, c, None)
+        self.assertEqual(s.discovery_floor, "6.8.4.pf1")
+        self.assertEqual(s.pf_release, c.sources.plasma_fusion)
+        self.assertEqual(s.recipes_ref, c.sources.recipes.commit)
+        self.assertEqual((s.branches, s.runs, s.open_reports), ([], [], set()))
+
+    def test_live_with_a_candidate_above_it(self):
+        s = load_state("live-157-candidate-160")
+        live, c = s.live, s.candidates[160]
+        self.assertEqual(live.set, 157)
+        self.assertEqual(list(s.candidates), [160])
+        self.assertIsNone(s.live_previous)
+        self.assertIsNone(s.first_promote)
+        # Live: set-157.json as promoted, with the approval it was published with.
+        self.assertEqual(set(live.approval), {Approval(*key, v.state, v.description, v.target_url,
+                                                       v.created_at)
+                                              for key, v in s.statuses.items()})
+        self.assertEqual(asdict(live) | {"approval": []}, asdict(SET_157))
+        self.assert_approved(s, live, None)
+        # C: live's three commits and both tags, built after it, current and available, and
+        # without a status of its own: no lane has run on 160.
+        self.assertTrue(same_sources(live, c))
+        self.assertEqual(c.sources, live.sources)
+        self.assertEqual([p.version.rsplit("-", 1)[1] for p in c.packages], ["160"] * 9)
+        self.assertEqual(s.current, {DB_CANDIDATES: 160})
+        self.assertEqual(s.artifact_ok, {160: True})
+        self.assertEqual(s.candidate_resolution, {160: Resolution(True, [])})
+        self.assertNotIn("set=160", {v.description for v in s.statuses.values()})
+        # Live resolves, and no exact record is stale in testing or [extra].
+        self.assertEqual(s.live_resolution, Resolution(True, []))
+        table = s.records_table[live.sources.recipes.commit]
+        self.assertEqual(set(s.extra_versions), names_asked_of_extra(s, live, c))
+        self.assertEqual(link_gaps(c, s.extra_versions), LinkGaps([], []))
+        self.assertEqual(set(s.testing_versions),
+                         {row.package for row in table if row.mode in ("exact", "ignore")})
+        for versions in (s.extra_versions, s.testing_versions):
+            self.assertEqual(stale_records(live, table, versions), [])
+        self.assertEqual(s.discovery_floor, "6.8.4.pf1")
+        self.assertEqual(s.pf_release, live.sources.plasma_fusion)
+        self.assertEqual((s.branches, s.runs, s.open_reports), ([], [], set()))
+        self.assertTrue(all(key[2] != ARCH_LANE or v.description == "set=157"
+                            for key, v in s.statuses.items()))
+
+
+class FormatTest(unittest.TestCase):
+    def test_a_changed_manifest_is_restamped_and_checked(self):
+        data = minimal() | {"candidates": [{
+            "from": "set-157.json",
+            "change": {"set": 161, "target": "extra", "sources.kwin.tag": "v6.8.5-pf1",
+                       "sources.kwin.commit": "b" * 40, "linked.kconfig": "6.33.0",
+                       "linked.libfoo": "1.0"},
+            "pkgver": {"kwin-fusion": "6.8.5.pf1"},
+        }]}
+        c = state_of(data).candidates[161]
+        self.assertEqual((c.set, c.target), (161, "extra"))
+        self.assertEqual(c.sources.kwin, Source("archledger/kwin", "b" * 40, "v6.8.5-pf1"))
+        self.assertEqual((c.linked["kconfig"], c.linked["libfoo"]), ("6.33.0", "1.0"))
+        versions = {p.name: p.version for p in c.packages}
+        self.assertEqual(versions["kwin-fusion"], "6.8.5.pf1-161")
+        self.assertEqual(versions["plasma-fusion-full"], "0.9.1-161")
+        self.assertEqual(c.packages[0].file, "kwin-fusion-6.8.5.pf1-161-x86_64.pkg.tar.zst")
+
+    def test_a_base_gives_every_field_the_file_does_not(self):
+        base = load_state("live-157-candidate-160")
+        for name, data in (("base", {"base": "live-157-candidate-160"}),
+                           ("about", {"base": "live-157-candidate-160", "about": ["x"]})):
+            with self.subTest(name):
+                self.assertEqual(state_of(data), base)
+        changed = state_of({"base": "live-157-candidate-160", "open_reports": ["other-move"],
+                            "extra_versions": {"kdecoration": "6.8.5"}})
+        self.assertEqual(changed.open_reports, {"other-move"})
+        # A field is replaced as a whole, never merged.
+        self.assertEqual(changed.extra_versions, {"kdecoration": "6.8.5"})
+        self.assertEqual(changed.candidates, base.candidates)
+
+    def test_every_field_is_read_into_its_type(self):
+        data = minimal() | {
+            "candidates": ["set-157.json"],
+            "current": {DB_CANDIDATES: 157},
+            "binding_errors": {"158": "no artifact-158.json"},
+            "acknowledged": [158],
+            "artifact_ok": {"157": False},
+            "live_resolution": {"ok": False, "unsatisfied": ["qt6-base=6.12.1"]},
+            "candidate_resolution": {"157": {"ok": True, "unsatisfied": []}},
+            "first_promote": 157,
+            "records_table": {"9ab68237adc08a2e845ab874a3b7aa580deada5c": "records.tsv"},
+            "extra_versions": {"kdecoration": "6.8.4", "old-lib": None},
+            "statuses": [{"repo": "archledger/kwin", "commit": "a" * 40,
+                          "context": "full-profile/fedora", "state": "failure",
+                          "description": None, "target_url": "https://example.org/1",
+                          "created_at": "2026-12-12T12:00:00Z"}],
+            "tags": [{"repo": "archledger/kwin", "tag": "v6.8.5-pf1", "commit": "a" * 40,
+                      "ok": False, "reason": "tag v6.8.5-pf1 not found"}],
+            "branches": [{"name": "candidate/6.8.5-pf1", "commit": "a" * 40,
+                          "fork_ci_ok": True}],
+            "discovery_floor": "6.8.4.pf1",
+            "runs": [{"title": "t", "status": "completed", "conclusion": "failure",
+                      "created_at": "2026-12-13T10:00:00Z", "number": 61, "attempt": 2}],
+            "open_reports": ["binding-158"],
+        }
+        s = state_of(data)
+        self.assertEqual(s.binding_errors, {158: "no artifact-158.json"})
+        self.assertEqual(s.acknowledged, {158})
+        self.assertEqual(s.artifact_ok, {157: False})
+        self.assertEqual(s.live_resolution, Resolution(False, ["qt6-base=6.12.1"]))
+        self.assertEqual(s.candidate_resolution, {157: Resolution(True, [])})
+        self.assertEqual(s.first_promote, 157)
+        self.assertEqual(s.extra_versions, {"kdecoration": "6.8.4", "old-lib": None})
+        key = ("archledger/kwin", "a" * 40, "full-profile/fedora")
+        self.assertEqual(list(s.statuses), [key])
+        self.assertEqual((s.statuses[key].state, s.statuses[key].target_url),
+                         ("failure", "https://example.org/1"))
+        tag = s.tags["archledger/kwin", "v6.8.5-pf1", "a" * 40]
+        self.assertEqual((tag.ok, tag.reason), (False, "tag v6.8.5-pf1 not found"))
+        self.assertEqual((s.branches[0].name, s.branches[0].fork_ci_ok),
+                         ("candidate/6.8.5-pf1", True))
+        self.assertEqual((s.runs[0].number, s.runs[0].attempt, s.runs[0].conclusion),
+                         (61, 2, "failure"))
+        self.assertEqual(s.open_reports, {"binding-158"})
+
+    def test_mistakes_are_refused(self):
+        status = {"repo": "archledger/kwin", "commit": "a" * 40, "context": "full-profile/arch",
+                  "state": "success", "description": "set=157", "target_url": None,
+                  "created_at": "2026-12-12T12:00:00Z"}
+        bad = {
+            "an unknown field": minimal() | {"live_resolutoin": None},
+            "a missing field": {k: v for k, v in minimal().items() if k != "runs"},
+            "a set number that is not one": minimal() | {"artifact_ok": {"x": True}},
+            "a set number with a leading zero": minimal() | {"artifact_ok": {"0157": True}},
+            "a set twice": minimal() | {"candidates": ["set-157.json", "set-157.json"]},
+            "a status twice": minimal() | {"statuses": [status, status]},
+            "a status without its target_url": minimal() | {"statuses": [
+                {k: v for k, v in status.items() if k != "target_url"}]},
+            "a status with another field": minimal() | {"statuses": [status | {"id": 1}]},
+            "a time without its zone": minimal() | {"now": "2026-12-13T12:00:00"},
+            "ok with something unsatisfied": minimal() | {
+                "live_resolution": {"ok": True, "unsatisfied": ["x"]}},
+            "a change through a missing field": minimal() | {"candidates": [
+                {"from": "set-157.json", "change": {"source.kwin.tag": "v6.8.5-pf1"}}]},
+            "a change load() refuses": minimal() | {"candidates": [
+                {"from": "set-157.json", "change": {"sources.kwin.tagg": "v6.8.5-pf1"}}]},
+            "a manifest spec with another key": minimal() | {"candidates": [
+                {"from": "set-157.json", "set": 160}]},
+            "a pkgver for no package": minimal() | {"candidates": [
+                {"from": "set-157.json", "pkgver": {"kwin": "6.8.5"}}]},
+            "a base and a field it lacks": {"base": "live-157-candidate-160", "other": 1},
+            "about as one string": minimal() | {"about": "x"},
+        }
+        for what, data in bad.items():
+            with self.subTest(what), self.assertRaises(ValueError):
+                state_of(data)
+
+    def test_files_are_read_strictly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "minimal.json").write_text(json.dumps(minimal()))
+            (directory / "derived.json").write_text('{"base": "minimal", "runs": []}')
+            (directory / "twice.json").write_text(json.dumps(minimal())[:-1] + ', "runs": []}')
+            (directory / "loop.json").write_text('{"base": "loop"}')
+            self.assertEqual(load_state("derived", directory), state_of(minimal()))
+            for name in ("twice", "loop", "missing"):
+                with self.subTest(name), self.assertRaises(ValueError):
+                    load_state(name, directory)
+
+
+if __name__ == "__main__":
+    unittest.main()
