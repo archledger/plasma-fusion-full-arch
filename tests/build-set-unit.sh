@@ -639,6 +639,18 @@ check_rejects_pf_tag_other_than_pkgver() {
   [ "$(manifest sources plasma_fusion tag)" = "v$PFV" ] || fail "$(manifest sources)"
 }
 
+check_repo_candidate_needs_pf_tag() {
+  unset 'A[--pf-tag]'
+  expect_exit 2 "--pf-tag" || return 0
+  A[--pf-tag]=''
+  expect_exit 2 "--pf-tag" || return 0
+  [ ! -s "$F/log/calls" ] || fail "it ran before refusing a missing tag"
+  A[--signing]=throwaway
+  unset 'A[--pf-tag]'
+  expect_exit 0 || return 0
+  [ "$(manifest sources plasma_fusion tag)" = null ] || fail "$(manifest sources)"
+}
+
 check_expect_rejects_another_text_form() {
   local e
   for e in qt6-base 'qt6-svg=6.12.1 qt6-base=6.12.1' 'qt6-base=6.12.1  qt6-svg=6.12.1' \
@@ -985,6 +997,7 @@ CHECKS=(
   check_rejects_low_pkgrel
   check_rejects_short_commit
   check_rejects_pf_tag_other_than_pkgver
+  check_repo_candidate_needs_pf_tag
   check_expect_rejects_another_text_form
   check_expect_mismatch_exits_3
   check_expect_ignores_arch_pkgrel

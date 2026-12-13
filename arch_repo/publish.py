@@ -5,6 +5,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -23,6 +24,7 @@ from .manifest import (
     candidate_db,
     load,
     no_repeated_keys,
+    parse_expect,
 )
 from .pkgbuild import static_names_and_version
 
@@ -66,7 +68,7 @@ def run_output(args: list[str]) -> bytes:
 
 
 def attestation_reason(result: object, name: str, sha: str, repo: str, run_id: str,
-                       attempt: int, commit: str) -> str | None:
+                       attempt: int, commit: str, exact: bool) -> str | None:
     missing = f"no attestation for {name}"
     if not isinstance(result, list):
         return missing
@@ -87,6 +89,8 @@ def attestation_reason(result: object, name: str, sha: str, repo: str, run_id: s
                 why, rank = f"{name} was attested by run {run[1]}, this is run {run_id}", 2
             elif int(run[2]) > attempt:
                 why, rank = f"{name} was attested by a later attempt ({run[2]})", 3
+            elif exact and int(run[2]) != attempt:
+                why, rank = f"{name} was attested by attempt {run[2]}, expected {attempt}", 3
             else:
                 subjects = verification["statement"]["subject"]
                 hashes = [s["digest"]["sha256"] for s in subjects if s["name"] == name]
@@ -124,7 +128,7 @@ def verify(args) -> int:
         except (subprocess.CalledProcessError, ValueError):
             result = None
         reason = attestation_reason(result, path.name, sha, args.repo, args.run_id,
-                                    int(args.run_attempt), args.commit)
+                                    int(args.run_attempt), args.commit, args.exact_attempt)
         if reason:
             print(reason, file=sys.stderr)
             bad = True
@@ -192,15 +196,12 @@ def request_sources(inputs: dict) -> Sources:
     return src
 
 
-def check(args) -> int:
-    entries = files(args.setdir)
-    manifest = load(text(args.setdir / "set.json"))
-    inputs = json.loads(text(args.inputs), object_pairs_hook=no_repeated_keys)
+def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str) -> None:
     if not isinstance(inputs, dict):
         raise ValueError("inputs must be a JSON object")
-    if str(manifest.set) != args.set:
+    if str(manifest.set) != number:
         raise ValueError("set number differs from the request")
-    if manifest.run_url != args.run_url:
+    if manifest.run_url != run_url:
         raise ValueError("set.json run_url differs from the trusted build run URL")
     if manifest.image != text(ROOT / "image.ref").strip():
         raise ValueError("set.json image differs from image.ref at the workflow commit")
@@ -209,10 +210,18 @@ def check(args) -> int:
     for key in ("kind", "target", "signing"):
         if getattr(manifest, key) != inputs[key]:
             raise ValueError(f"{key} differs from the request")
-    expected_sources = request_sources(inputs)
-    if manifest.sources != expected_sources:
+    if manifest.kind == "candidate" and manifest.signing == "repo" and not inputs.get("pf_tag"):
+        raise ValueError("a repository candidate requires pf_tag")
+    if manifest.sources != request_sources(inputs):
         raise ValueError("source commits, repositories or tags differ from the request")
 
+
+def check(args) -> int:
+    entries = files(args.setdir)
+    manifest = load(text(args.setdir / "set.json"))
+    inputs = json.loads(text(args.inputs), object_pairs_hook=no_repeated_keys)
+    check_request(manifest, inputs, args.set, args.run_url)
+    expected_sources = manifest.sources
     names, pf = static_names_and_version(text(args.pf_pkgbuild_text))
     if set(names) != set(SET_NAMES) - {"kwin-fusion", "plasma-fusion-full"}:
         raise ValueError("pkgname in the PKGBUILD is not the seven Plasma Fusion packages")
@@ -253,6 +262,48 @@ def check(args) -> int:
     return 0
 
 
+def upload_identity(manifest: Manifest) -> dict:
+    """Only the dispatch and verified job outputs can identify the original upload."""
+    env = os.environ
+    repo, run_id = env["GITHUB_REPOSITORY"], env["GITHUB_RUN_ID"]
+    attempt, artifact_id = env["UPLOAD_ATTEMPT"], env["ARTIFACT_ID"]
+    sha, archive = env["GITHUB_SHA"], env["ARTIFACT_DIGEST"]
+    if not (REPO.fullmatch(repo) and SHA.fullmatch(sha) and SHA256.fullmatch(archive)
+            and all(DECIMAL.fullmatch(n) for n in (run_id, attempt, artifact_id))):
+        raise ValueError("invalid upload identity; dispatch a fresh build")
+    inputs = json.loads(env["BUILD_INPUTS"], object_pairs_hook=no_repeated_keys)
+    check_request(manifest, inputs, env["SET"], f"https://github.com/{repo}/actions/runs/{run_id}")
+    if manifest.kind != "candidate" or manifest.signing != "repo":
+        raise ValueError("only repository candidates have an artifact record")
+    if not all(isinstance(value, str) for value in inputs.values()):
+        raise ValueError("expected string dispatch inputs")
+    parse_expect(inputs.get("expect", ""))
+    if any("v" + pkg.version.rsplit("-", 1)[0] != inputs["pf_tag"]
+           for pkg in manifest.packages if pkg.name != "kwin-fusion"):
+        raise ValueError("pf_tag differs from the candidate package version")
+    return dict(repository=repo, set=int(env["SET"]), run_id=int(run_id), run_attempt=int(attempt),
+                head_sha=sha, inputs=inputs, artifact_id=int(artifact_id), artifact_sha256=archive)
+
+
+def artifact_record(manifest: Manifest, data: bytes, database: Path) -> bytes:
+    record = upload_identity(manifest)
+    # A missing asset cannot tell us which signature bytes a retry may restore.
+    outputs = [database.with_suffix(ext) for ext in (".db.sig", ".files", ".files.sig")]
+    outputs.extend(database.parent / f"{pkg.file}.sig" for pkg in manifest.packages)
+    record.update(manifest_sha256=hashlib.sha256(data).hexdigest(),
+                  database_sha256=digest(database),
+                  signed_files_sha256={path.name: digest(regular(path)) for path in outputs})
+    return (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+
+
+def write_record(args) -> int:
+    data = regular(args.stage / "set.json").read_bytes()
+    manifest = load(data.decode())
+    database = regular(args.stage / f"{candidate_db(manifest.target)}.db")
+    sys.stdout.buffer.write(artifact_record(manifest, data, database))
+    return 0
+
+
 def prepare_sign(args) -> int:
     if args.db == DB_LIVE:
         raise ValueError("live database signing is disabled until live publication is enabled")
@@ -263,6 +314,8 @@ def prepare_sign(args) -> int:
         raise ValueError("signing mode differs from set.json")
     if manifest.kind != "candidate" or args.db != candidate_db(manifest.target):
         raise ValueError("database does not match the candidate target")
+    if args.signing == "repo":
+        upload_identity(manifest)
     check_packages(args.setdir, manifest, entries, copy_to=args.stage)
     (args.stage / "set.json").write_bytes(data)
     print(manifest.set)
@@ -276,6 +329,7 @@ def main() -> int:
     provenance = commands.add_parser("verify-provenance")
     for name in ("repo", "run-id", "run-attempt", "commit"):
         provenance.add_argument(f"--{name}", required=True)
+    provenance.add_argument("--exact-attempt", action="store_true")
     provenance.add_argument("setdir", type=Path)
     provenance.set_defaults(action=verify, error_code=7)
 
@@ -293,6 +347,10 @@ def main() -> int:
     sign.add_argument("setdir", type=Path)
     sign.add_argument("stage", type=Path)
     sign.set_defaults(action=prepare_sign, error_code=2)
+
+    record = commands.add_parser("artifact-record")
+    record.add_argument("stage", type=Path)
+    record.set_defaults(action=write_record, error_code=2)
 
     args = parser.parse_args()
     try:

@@ -20,7 +20,8 @@
 # OUT/debug/.
 #
 # The source form follows from --kind alone. A candidate builds kwin and Plasma Fusion from their
-# commits (stamp.sh --from commit), even when tags are given: its --kwin-tag only names the
+# commits (stamp.sh --from commit). Repository signing needs the intended --pf-tag; neither
+# candidate tag needs to exist yet. Its --kwin-tag only names the
 # version kwin-fusion gets. A rebuild, the only build that goes straight to live, builds both from
 # the owner's signed tags (--from tag): the fork's TAG and Plasma Fusion's v<pkgver>, which
 # makepkg's ?signed check verifies against the release key (keys/release-signing-key.asc).
@@ -243,6 +244,8 @@ validate_args() {
     [ -n "$PF_TAG" ] || die 2 "a rebuild needs both of the owner's signed tags: --pf-tag is missing"
     [ "$SIGNING" = repo ] || die 2 "a rebuild goes straight to live, which only the repository" \
       "key signs: --signing $SIGNING is refused"
+  elif [ "$SIGNING" = repo ] && [ -z "$PF_TAG" ]; then
+    die 2 "a repository candidate needs --pf-tag v<pkgver>"
   fi
   [[ $RUN_URL =~ $RUN_URL_RE ]] || die 2 "--run-url '$RUN_URL' is not a workflow run's URL"
   [ -d "$PF_DIR" ] || die 2 "--pf-repo $PF_DIR is not a directory"

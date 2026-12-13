@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 work=$1
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+export GH_CONFIG_DIR=$work/gh-config
 export FAKE_RELEASE=$work/remote FAKE_STARTERS=$work/starters GH_LOG=$work/log
 mkdir "$FAKE_RELEASE" "$FAKE_STARTERS" "$work/fake"
 export PATH="$work/fake:$PATH"
@@ -76,10 +78,47 @@ elif args[:3] == ["release", "upload", "candidates"]:
         if out.name == os.getenv("FAIL_UPLOAD"):
             sys.exit("simulated upload interruption")
         shutil.copyfile(f, out)
+        if out.name == os.getenv("INCOMPLETE_UPLOAD"):
+            out.write_bytes(b"")
+            (starters / out.name).touch()
 else:
     sys.exit(f"unexpected fake gh arguments: {args!r}")
 FAKE
-chmod +x "$work/fake/gh"
+chmod 700 "$work/fake/gh"
+
+GNUPGHOME=$(mktemp -d "$work/gpg.XXXXXX")
+export GNUPGHOME
+trap 'gpgconf --kill all; rm -rf -- "$GNUPGHOME"' EXIT
+for user in publisher other; do
+  gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key \
+    "Fixture <$user@example.test>" ed25519 sign 1d >"$work/gpg" 2>&1
+done
+mkdir "$work/keys"
+cp keys/never-sign.fpr "$work/keys/"
+gpg --batch --with-colons --list-secret-keys publisher@example.test 2>"$work/gpg" |
+  awk -F: '$1 == "fpr" {print $10}' >"$work/keys/FINGERPRINT"
+pin=$(cat "$work/keys/FINGERPRINT")
+gpg --batch --armor --export "$pin" >"$work/keys/plasma-fusion-full-arch.asc"
+export GITHUB_REPOSITORY=example/arch GITHUB_RUN_ID=20000000057 GITHUB_RUN_ATTEMPT=3
+export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+export ARTIFACT_ID=16613560283 UPLOAD_ATTEMPT=1
+ARTIFACT_DIGEST=$(printf 'b%.0s' {1..64})
+export ARTIFACT_DIGEST
+declare -A numbers=()
+
+make_signed() {
+  local out=$1 n=$2
+  numbers[$out]=$n
+  bash tests/make-fixture-set.sh "$work/set-$n" "$n" repo
+  sed -i 's|archledger/plasma-fusion-full-arch/actions|example/arch/actions|' \
+    "$work/set-$n/set.json"
+  BUILD_INPUTS=$(cat "$work/inputs.json")
+  export BUILD_INPUTS
+  local fixture
+  fixture=$(gpg --batch --armor --export-secret-keys "$pin")
+  PRIVATE_FIXTURE=$fixture SET=$n bash bin/sign-set.sh --db "$db" --key-env PRIVATE_FIXTURE \
+    --keys-dir "$work/keys" "$work/set-$n" "$out"
+}
 
 make_output() {
   local out=$1 n=$2 mode=$3 pkg file
@@ -92,8 +131,12 @@ make_output() {
 }
 
 run_publish() {
+  [[ $(command -v gh) == "$work/fake/gh" && -x $work/fake/gh ]] || exit 1
   local expected=$1 out=$2 why=${3-} status=0
-  bash bin/publish-candidates.sh --repo example/arch --db "$db" "$out" \
+  local -a options=()
+  local number=${numbers[$out]-}
+  if [ -n "$number" ]; then options=(--keys-dir "$work/keys"); fi
+  SET=$number bash bin/publish-candidates.sh --repo example/arch --db "$db" "${options[@]}" "$out" \
     >"$work/output" 2>&1 || status=$?
   if [ "$status" != "$expected" ] ||
     { [ -n "$why" ] && ! grep -Fq -- "$why" "$work/output"; }; then
@@ -111,7 +154,7 @@ no_mutations() {
 }
 
 remote_id() {
-  gh api 'repos/example/arch/releases/1/assets?per_page=100' --paginate --slurp |
+  "$work/fake/gh" api 'repos/example/arch/releases/1/assets?per_page=100' --paginate --slurp |
     python -c 'import json, sys
 print(next(asset["id"] for page in json.load(sys.stdin) for asset in page
            if asset["name"] == sys.argv[1]))' "$1"
@@ -174,9 +217,75 @@ PY
 bad_id=plasma-fusion-decoration-0.9.1-157-x86_64.pkg.tar.zst
 first_sig_id=$(remote_id "${first##*/}.sig")
 first_pkg_id=$(remote_id "${first##*/}")
-make_output "$two" 158 repo
+make_signed "$two" 158
+record=artifact-158.json
+check_signed_artifact_record() {
+  if [[ ! -s $two/$record || ! -s $two/$record.sig ]]; then
+    echo "missing signed $record" >&2
+    exit 1
+  fi
+  gpg --batch --assert-signer "$pin" --verify "$two/$record.sig" "$two/$record" \
+    >"$work/gpg" 2>&1
+  python - "$work" "$two" "$db" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+work, out, db = sys.argv[1:]
+source = (Path(work) / "set-158/set.json").read_bytes()
+assert (Path(out) / "set.json").read_bytes() == source
+assert json.loads(source)["schema"] == 1
+record = json.loads((Path(out) / "artifact-158.json").read_bytes())
+signed_files = [Path(out) / f"{db}.{ext}" for ext in ("db.sig", "files", "files.sig")]
+signed_files.extend(Path(out).glob("*.pkg.tar.zst.sig"))
+assert len(signed_files) == 12
+assert record == dict(
+    repository="example/arch", set=158, run_id=20000000057, run_attempt=1,
+    head_sha="a" * 40, artifact_id=16613560283, artifact_sha256="b" * 64,
+    inputs=json.loads((Path(work) / "inputs.json").read_bytes()),
+    manifest_sha256=hashlib.sha256(source).hexdigest(),
+    database_sha256=hashlib.sha256((Path(out) / f"{db}.db").read_bytes()).hexdigest(),
+    signed_files_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in signed_files},
+)
+PY
+  : >"$GH_LOG"
+  mv "$two/$record.sig" "$work/good.sig"
+  run_publish 2 "$two"
+  gpg --batch --local-user other@example.test --detach-sign "$two/$record"
+  run_publish 2 "$two" signature
+  mv "$work/good.sig" "$two/$record.sig"
+  gpg --batch --with-colons --list-secret-keys other@example.test 2>"$work/gpg" |
+    awk -F: '$1 == "fpr" {print $10}' >"$work/keys/FINGERPRINT"
+  run_publish 2 "$two" signature
+  printf '%s\n' "$pin" >"$work/keys/FINGERPRINT"
+  for path in "$two/$db.db" "$two/set.json" "$two/$record"; do
+    cp "$path" "$work/original"
+    printf ' ' >>"$path"
+    run_publish 2 "$two"
+    mv "$work/original" "$path"
+  done
+  ARTIFACT_ID=222 run_publish 2 "$two"
+  UPLOAD_ATTEMPT=2 run_publish 2 "$two"
+  ARTIFACT_DIGEST=${ARTIFACT_DIGEST/b/a} run_publish 2 "$two"
+  test ! -s "$GH_LOG"
+  echo "  OK check_signed_artifact_record: pinned signature and all bindings before gh"
+}
+check_signed_artifact_record
 : >"$GH_LOG"
 BAD_ID=$bad_id run_publish 0 "$two"
+python - "$GH_LOG" "$FAKE_RELEASE" "$two" "$db" <<'PY'
+import sys
+from pathlib import Path
+
+log, remote, out, db = sys.argv[1:]
+uploads = [s for s in Path(log).read_text().splitlines() if s.startswith("release upload ")]
+aliases = next(i for i, s in enumerate(uploads) if "--clobber" in s)
+for name in ["artifact-158.json", "artifact-158.json.sig", "set-158.json", "set-158.db"]:
+    assert any(Path(arg).name == name for s in uploads[:aliases] for arg in s.split())
+    source = {"set-158.json": "set.json", "set-158.db": db + ".db"}.get(name, name)
+    assert (Path(remote) / name).read_bytes() == (Path(out) / source).read_bytes()
+PY
 if [ ! -f "$FAKE_RELEASE/$restored" ] || [ ! -f "$FAKE_RELEASE/$restored.sig" ]; then
   echo "pruning removed a same-name replacement or its signature" >&2
   exit 1
@@ -199,6 +308,46 @@ test -f "$FAKE_RELEASE/trial-key-157.asc"
 test ! -e "$FAKE_RELEASE/trial-key-158.asc"
 test "$(cat "$FAKE_RELEASE/current-$db.json")" = "$(cat "$two/set.json")"
 echo "  OK replacement retires only previous package assets and retains snapshots"
+
+: >"$GH_LOG"
+for name in "$record" "$record.sig"; do
+  touch "$FAKE_STARTERS/$name"
+  run_publish 4 "$two"
+  rm "$FAKE_STARTERS/$name"
+  BAD_DIGEST=$name run_publish 4 "$two"
+  mv "$FAKE_RELEASE/$name" "$work/"
+  run_publish 4 "$two"
+done
+mv "$work/$record" "$work/$record.sig" "$FAKE_RELEASE/"
+for field in artifact_id run_attempt; do
+  python - "$two/$record" "$field" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+record = json.loads(path.read_bytes())
+record[sys.argv[2]] += 1
+path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+PY
+  gpg --batch --yes --local-user "$pin" --detach-sign "$two/$record"
+  if [ "$field" = artifact_id ]; then
+    ARTIFACT_ID=16613560284 run_publish 4 "$two" "$record"
+  else
+    UPLOAD_ATTEMPT=2 run_publish 4 "$two" "$record"
+  fi
+  cp "$FAKE_RELEASE/$record" "$FAKE_RELEASE/$record.sig" "$two/"
+done
+no_mutations
+echo "  OK incomplete, absent and differently bound signed records cannot replace a snapshot"
+
+: >"$GH_LOG"
+cp "$two/$db.db.sig" "$work/database.sig"
+printf changed >>"$two/$db.db.sig"
+run_publish 4 "$two" "$db.db.sig"
+mv "$work/database.sig" "$two/$db.db.sig"
+no_mutations
+echo "  OK a retry cannot re-sign aliases for the same current set"
 
 current=current-$db.json
 kwin_158=kwin-fusion-6.8.4.pf1-158-x86_64.pkg.tar.zst
@@ -238,7 +387,7 @@ starter_old=plasma-fusion-style-0.9.1-157-x86_64.pkg.tar.zst.sig
 touch "$FAKE_RELEASE/$starter_old" "$FAKE_STARTERS/$starter_old"
 
 three=$work/third
-make_output "$three" 159 repo
+make_signed "$three" 159
 FAIL_UPLOAD=$current run_publish 2 "$three"
 test ! -e "$FAKE_RELEASE/$current"
 test -s "$FAKE_RELEASE/set-159.json"
@@ -247,6 +396,16 @@ test -s "$FAKE_RELEASE/$kwin_158"
 run_publish 2 "$two" 'newer set 159'
 no_mutations
 echo "  OK archived manifest prevents rollback after delete-then-fail of current"
+
+for alias in "$db.db.sig" "$db.files.sig" "$db.files"; do
+  cp "$three/$alias" "$work/saved-alias"
+  printf changed >>"$three/$alias"
+  : >"$GH_LOG"
+  run_publish 4 "$three" "$alias"
+  no_mutations
+  mv "$work/saved-alias" "$three/$alias"
+done
+echo "  OK losing current does not permit different signed output on retry"
 
 sig_158_id=$(remote_id "$kwin_158.sig")
 pkg_158_id=$(remote_id "$kwin_158")
@@ -273,13 +432,14 @@ test "$(deleted_ids | sed -n '1p')" = "$pkg_158_id"
 [[ ! -e $FAKE_RELEASE/$kwin_158 && ! -e $FAKE_RELEASE/$kwin_158.sig ]]
 test -f "$FAKE_RELEASE/$starter_old"
 test "$(cat "$FAKE_RELEASE/$newly_restored")" = 'restored between attempts'
-test "$(cat "$FAKE_RELEASE/$newly_restored.sig")" = fixture
+test "$(sha256sum <"$FAKE_RELEASE/$newly_restored.sig")" = \
+  "$(sha256sum <"$two/$newly_restored.sig")"
 grep -F "Keeping $bare_old" "$work/output" >/dev/null
 echo "  OK same signed bytes resume current and pruning without clobbering equal aliases"
 
 four=$work/fourth
 five=$work/fifth
-make_output "$four" 160 repo
+make_signed "$four" 160
 FAIL_UPLOAD=$db.db run_publish 2 "$four"
 test ! -e "$FAKE_RELEASE/$db.db"
 test "$(cat "$FAKE_RELEASE/$current")" = "$(cat "$three/set.json")"
@@ -289,14 +449,21 @@ printf resigned >"$four/$kwin_160.sig"
 : >"$GH_LOG"
 run_publish 4 "$four" "$kwin_160.sig"
 no_mutations
-make_output "$five" 161 repo
+mv "$FAKE_RELEASE/$kwin_160.sig" "$work/detached"
+run_publish 4 "$four" "$kwin_160.sig"
+no_mutations
+mv "$work/detached" "$FAKE_RELEASE/$kwin_160.sig"
+echo "  OK a missing remote package signature cannot be replaced with new bytes"
+make_signed "$five" 161
 run_publish 0 "$five"
 test "$(cat "$FAKE_RELEASE/$current")" = "$(cat "$five/set.json")"
-for n in 159 160; do
+for n in 158 159 160; do
   name=kwin-fusion-6.8.4.pf1-$n-x86_64.pkg.tar.zst
   [[ ! -e $FAKE_RELEASE/$name && ! -e $FAKE_RELEASE/$name.sig ]]
   test -f "$FAKE_RELEASE/set-$n.json"
   test -f "$FAKE_RELEASE/set-$n.db"
+  test -s "$FAKE_RELEASE/artifact-$n.json"
+  test -s "$FAKE_RELEASE/artifact-$n.json.sig"
 done
 for keep in "$other.db" "current-$other.json" "$beta_pkg" "$beta_pkg.sig" "$unknown" \
   set-156.json "$old_beta_pkg" "$old_beta_pkg.sig" set-157.json set-157.db trial-key-157.asc \
@@ -327,3 +494,77 @@ run_publish 2 "$five" 'incomplete'
 no_mutations
 test ! -s "$FAKE_RELEASE/$current"
 echo "  OK an unfinished alias is neither used nor automatically replaced"
+
+rm "$FAKE_STARTERS/$current"
+cp "$five/set.json" "$FAKE_RELEASE/$current"
+six=$work/sixth
+make_signed "$six" 162
+kwin_161=kwin-fusion-6.8.4.pf1-161-x86_64.pkg.tar.zst
+kwin_162=kwin-fusion-6.8.4.pf1-162-x86_64.pkg.tar.zst
+for incomplete in "$kwin_162" "$kwin_162.sig" "$db.db.sig" "$db.files" "$current"; do
+  (
+    export FAKE_RELEASE=$work/partial FAKE_STARTERS=$work/incomplete
+    cp -R "$work/remote" "$FAKE_RELEASE"
+    cp -R "$work/starters" "$FAKE_STARTERS"
+    : >"$GH_LOG"
+    INCOMPLETE_UPLOAD=$incomplete run_publish 4 "$six" "$incomplete"
+    test -s "$FAKE_RELEASE/$kwin_161"
+    test -s "$FAKE_RELEASE/$kwin_161.sig"
+    test -z "$(deleted_ids)"
+    if [[ $incomplete != "$current" ]]; then
+      test "$(cat "$FAKE_RELEASE/$current")" = "$(cat "$five/set.json")"
+    fi
+    rm -rf "$FAKE_RELEASE" "$FAKE_STARTERS"
+  )
+done
+echo "  OK packages and aliases must finish before advancing current or pruning"
+
+for broken in set-161.json artifact-161.json.sig artifact-161.json; do
+  (
+    export FAKE_RELEASE=$work/untrusted
+    cp -R "$work/remote" "$FAKE_RELEASE"
+    if [[ $broken == artifact-161.json ]]; then
+      rm "$FAKE_RELEASE/$broken"
+    elif [[ $broken == *.sig ]]; then
+      cp "$FAKE_RELEASE/artifact-160.json.sig" "$FAKE_RELEASE/$broken"
+    else
+      printf ' ' >>"$FAKE_RELEASE/$broken"
+    fi
+    run_publish 0 "$six"
+    test -s "$FAKE_RELEASE/$kwin_161"
+    test -s "$FAKE_RELEASE/$kwin_161.sig"
+    rm -rf "$FAKE_RELEASE"
+  )
+done
+echo "  OK unauthenticated archives do not authorize deletion"
+
+for fault in other-current missing-current incomplete-key; do
+  (
+    export FAKE_RELEASE=$work/foreign FAKE_STARTERS=$work/foreign-starters
+    cp -R "$work/remote" "$FAKE_RELEASE"
+    cp -R "$work/starters" "$FAKE_STARTERS"
+    sed 's/"signing": "repo"/"signing": "throwaway"/' "$old_beta/set.json" \
+      >"$FAKE_RELEASE/set-156.json"
+    printf fixture >"$FAKE_RELEASE/trial-key-156.asc"
+    if [[ $fault == other-current ]]; then
+      sed 's/"target": "testing"/"target": "kde-unstable"/' "$FAKE_RELEASE/set-156.json" \
+        >"$FAKE_RELEASE/current-$other.json"
+    elif [[ $fault == missing-current ]]; then
+      cp "$old_beta/$db.db" "$FAKE_RELEASE/$other.db"
+      rm "$FAKE_RELEASE/current-$other.json"
+    else
+      touch "$FAKE_STARTERS/trial-key-156.asc"
+    fi
+    run_publish 0 "$six"
+    test -s "$FAKE_RELEASE/$old_beta_pkg"
+    test -s "$FAKE_RELEASE/$old_beta_pkg.sig"
+    rm -rf "$FAKE_RELEASE" "$FAKE_STARTERS"
+  )
+done
+echo "  OK foreign current sets and unconfirmed trial keys never authorize cleanup"
+
+: >"$GH_LOG"
+INCOMPLETE_UPLOAD=artifact-162.json.sig run_publish 4 "$six" 'artifact-162.json.sig'
+if grep -Fq -- '--clobber' "$GH_LOG"; then exit 1; fi
+test ! -s "$work/remote/artifact-162.json.sig"
+echo "  OK aliases wait for both uploaded record digests"

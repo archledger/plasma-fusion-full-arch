@@ -10,8 +10,8 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: being set up. The build workflow builds, attests and verifies each set, then signs and
-publishes candidates. The first hosted trial, repository key and live publication are pending.
+Status: two throwaway sets passed installation and upgrade trials. The repository-key candidate
+still needs its own trial. Live publication is disabled.
 
 ## Why a separate repository
 
@@ -28,7 +28,7 @@ channel and nothing else.
   packages are, this repository owns building and publishing them. The signing environment sits
   here, away from plasma-fusion's many workflows.
 - The owner's release key never signs here (`keys/never-sign.fpr`). Only this repository's own
-  key will.
+  key signs repository-key candidates.
 
 ## Repositories
 
@@ -59,7 +59,11 @@ The publisher refuses sets older than the database's current or archived set man
 It uploads packages before the snapshots and database aliases, then removes older packages
 only when their uploaded digests match the retained manifests for that database. It removes
 the matching package's signature first and leaves replacements and unpaired signatures for
-maintainer review. The snapshots and trial keys stay available.
+maintainer review. Before pruning a repository-signed set, the publisher verifies its signed
+record against the archived manifest and database digests. Without that proof it keeps the
+packages. It also protects the other database's current set and keeps trial packages if the
+trial key is incomplete or missing, or the other database has lost its `current` pointer.
+The snapshots, records and trial keys stay available.
 
 ### Recovering a partial candidates upload
 
@@ -68,6 +72,8 @@ alias can be missing or the database and its signature temporarily out of sync. 
 the same signed output skips unchanged assets and resumes cleanup. If a hosted job failed after
 reaching upload, dispatch a fresh build for a new set number: rerunning the signing job can produce
 different signature bytes and collide with immutable assets. The publisher refuses such collisions.
+If any repository-signed packages reached the release without both record files, even identical
+output cannot resume that set. Never backfill the binding. Dispatch and qualify a higher set.
 
 A failed upload can leave an empty `starter` asset. The publisher never uses or automatically
 deletes it. If it occupies an alias the fresh set needs, a maintainer must inspect the failed
@@ -102,12 +108,15 @@ by hand, by anyone with `actions: write` on this repository:
 ```sh
 gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
   -f kind=candidate -f target=testing -f signing=repo \
-  -f kwin_tag=v<X.Y.Z>-pf<N> -f kwin_commit=<40 hex> -f pf_commit=<40 hex>
+  -f kwin_tag=v<X.Y.Z>-pf<N> -f kwin_commit=<40 hex> \
+  -f pf_tag=v<A.B.C> -f pf_commit=<40 hex>
 ```
 
 `target` is `extra`, `testing` or `kde-unstable`. `kwin_tag` names the fork version; for a
-candidate the tag need not exist yet. Add `-f pf_tag=v<A.B.C>` or `-f recipes_commit=<40 hex>`
-when needed. A rebuild (`kind=rebuild`) needs both tags, target `extra` and `signing=repo`.
+candidate the tag need not exist yet. A repository-key candidate also needs the intended
+`pf_tag`, `v` followed by the static PKGBUILD version at `pf_commit`. The build uses the commit
+even if that tag does not exist yet. To override `recipes.ref`, add `-f recipes_commit=<40 hex>`.
+A rebuild (`kind=rebuild`) needs both signed tags, target `extra` and `signing=repo`.
 `expect` (`-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2'`) names versions the build root
 must have; a mirror behind them fails the build, and the next watch asks again.
 
@@ -162,12 +171,27 @@ pins and Plasma holds. It requires `--run-url` from the trusted runner context, 
 workflow checkout's `image.ref`, and an empty `approval` list. The verifier also checks both
 owner-signed tags for a rebuild.
 
+For a repository-key candidate, the attestation must match the original upload attempt. Only
+`verify-set` and `publish-repo` may retry, with the original artifact ID, archive SHA-256 and
+attempt. If any of those are missing, dispatch a new build and qualify the higher set number.
+Never replace `set-<R>` or rerun the build to repair a publication.
+
 On success, the publisher downloads the same immutable artifact ID from the same run. The
 `repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package
 digests again and signs the packages and database files in a temporary keyring. A trial key
 can sign only a candidate; its public key is published with the set, and its fingerprint
 appears in the signing log and job summary. Rebuilds stop after verification, and the signer
 refuses the live database in either signing mode until live publication is wired up.
+
+Each repository-key candidate also leaves `artifact-<R>.json` and its detached `.sig` beside
+the snapshots. The record binds the repository, set, run, upload attempt, workflow commit and
+dispatch inputs to the artifact ID, archive SHA-256 and exact hashes of `set-<R>.json` and
+`set-<R>.db`. It also binds the detached package signatures and the other database aliases
+(`.db.sig`, `.files`, `.files.sig`) by name and SHA-256 in `signed_files_sha256`, so a retry
+cannot replace missing assets with newly signed bytes. The publisher checks the
+uploaded packages, signatures, records and snapshots before replacing the database aliases,
+then checks those aliases before advancing `current`. It verifies the entire upload before
+pruning. A throwaway set cannot be promoted by adding a record later.
 
 ## When something fails
 
@@ -180,9 +204,39 @@ watcher reports when the watch itself stops running.
 
 ## The repository key
 
-Not made yet. It will be a key made only for this repository (ed25519, signing only), held as the
-secret `ARCH_REPO_SIGNING_KEY` of the environment `repo-signing`, which only `main` can use. Its
-rotation and revocation are written here when it is made.
+`keys/plasma-fusion-full-arch.asc` is the public signing key. Compare `keys/FINGERPRINT`
+with the Arch repository line in `archledger/plasma-fusion`'s `docs/RELEASING.md` and compare
+the public key byte for byte with `.github/arch-repo-signing-key.asc` there. The release key
+is separate. The repository key is Ed25519, signing only, with no expiry.
+
+**Initial provisioning (owner only).** Use a trusted local checkout without an existing key
+or pin and an empty `repo-signing` environment restricted to the protected `main` branch.
+Choose a new file in a private local directory (mode 0700), outside Git and shared storage:
+
+```sh
+bin/make-repo-key.sh --repo archledger/plasma-fusion-full-arch --revocation-out "$private_file"
+```
+
+The generator uses a temporary keyring in `/dev/shm`, saves the revocation certificate
+(mode 0600) and both public files, then pipes the private export to the environment secret
+`ARCH_REPO_SIGNING_KEY`. It prints only the fingerprint and removes the keyring on exit. Keep
+the certificate private and backed up offline. It can revoke the key but cannot recover it.
+If the upload fails, check the environment first: GitHub may have accepted the request.
+Keep the certificate and public files until the outcome is known. Do not retry blindly.
+
+**Rotation.** Pause dispatches and stop any in-flight signing jobs. With owner approval, retire
+the old environment secret and generate a replacement in a clean checkout with the old public
+files removed. Preserve the old public key and certificate separately. Update both public keys
+and both fingerprint pins together in reviewed changes. Verify a fresh candidate in a clean
+guest before resuming distribution. Users must verify the new fingerprint independently and
+replace their old trust entry before updating.
+
+**Revocation.** If the key is lost or compromised, stop signing, remove the environment secret
+and warn users to disable the repository. In an isolated keyring import the old public key,
+remove the protective colon from the certificate's `-----BEGIN` line and import the certificate
+with `gpg --import`. Check that the old fingerprint is marked revoked. Export and distribute
+the revoked public key and instructions to remove trust in that fingerprint. Rotate as above
+and rebuild affected sets from verified sources. Do not reuse a suspect set or its signatures.
 
 ## Pins
 

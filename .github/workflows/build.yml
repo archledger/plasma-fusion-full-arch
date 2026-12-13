@@ -27,7 +27,7 @@
 #
 #   gh workflow run build.yml -R archledger/plasma-fusion-full-arch -f kind=candidate \
 #     -f target=testing -f signing=repo -f kwin_tag=v6.8.5-pf1 -f kwin_commit=<40 hex> \
-#     -f pf_commit=<40 hex> [-f pf_tag=v0.9.1] [-f recipes_commit=<40 hex>] \
+#     -f pf_commit=<40 hex> -f pf_tag=v0.9.1 [-f recipes_commit=<40 hex>] \
 #     [-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2']
 
 name: build
@@ -67,7 +67,7 @@ on:
         type: string
         required: true
       pf_tag:
-        description: "Plasma Fusion's tag v<pkgver> (a rebuild needs it)"
+        description: "Plasma Fusion v<pkgver> (required for repo; candidate tag need not exist)"
         type: string
         default: ""
       recipes_commit:
@@ -94,13 +94,19 @@ jobs:
     outputs:
       set: ${{ steps.set.outputs.r }}
       artifact-id: ${{ steps.upload-set.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload-set.outputs.artifact-digest }}
+      upload-attempt: ${{ github.run_attempt }}
     steps:
       - name: The set number
         id: set
         run: |
           set -euo pipefail
+          # A rerun keeps the same R, even if the first upload has since expired.
+          if [[ $GITHUB_RUN_ATTEMPT != 1 ]]; then
+            echo 'Dispatch a fresh build for a higher set number' >&2
+            exit 2
+          fi
           r=$((GITHUB_RUN_NUMBER + PKGREL_BASE))
-          # The attest job downloads set-<R> by this number: digits only.
           if ! [[ $r =~ ^[0-9]+$ ]]; then
             echo "set number '$r' is not a whole number" >&2
             exit 1
@@ -153,6 +159,23 @@ jobs:
           path: plasma-fusion
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Check the intended Plasma Fusion tag before building the image
+        id: candidate-tag
+        if: ${{ inputs.kind == 'candidate' && inputs.signing == 'repo' }}
+        env:
+          PF_COMMIT: ${{ inputs.pf_commit }}
+          PF_TAG: ${{ inputs.pf_tag }}
+        run: |
+          set -euo pipefail
+          git -C plasma-fusion show "$PF_COMMIT:packaging/arch/PKGBUILD" |
+            python3 -c '
+          import os, sys
+          from arch_repo.pkgbuild import static_names_and_version
+          _, version = static_names_and_version(sys.stdin.read())
+          if os.environ.get("PF_TAG") != "v" + version:
+              sys.exit("A repository candidate requires pf_tag=v<pkgver> at pf_commit")
+          '
 
       - name: Fork CI's Arch image, on image.ref's digest-pinned base
         run: |
@@ -210,6 +233,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: set-${{ steps.set.outputs.r }}
+          overwrite: false
           path: |
             out/*.pkg.tar.zst
             out/set.json
@@ -258,21 +282,33 @@ jobs:
       id-token: write # the attestation's signing certificate (Sigstore, through GitHub's OIDC)
       attestations: write # storing the attestation in this repository
     steps:
-      - name: The set number from the build job is digits only
+      - name: Require a single upload from the build job
+        id: validate-set
         env:
           SET: ${{ needs.build.outputs.set }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
+          UPLOAD_ATTEMPT: ${{ needs.build.outputs.upload-attempt }}
+          REPO_CANDIDATE: ${{ inputs.kind == 'candidate' && inputs.signing == 'repo' }}
         run: |
           set -euo pipefail
-          if ! [[ $SET =~ ^[0-9]+$ ]]; then
-            echo "set number '$SET' is not a whole number" >&2
-            exit 1
+          if ! [[ $SET =~ ^[1-9][0-9]*$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ &&
+                  $UPLOAD_ATTEMPT =~ ^[1-9][0-9]*$ && $ARTIFACT_DIGEST =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Invalid or missing set upload identity; dispatch a fresh build' >&2
+            exit 2
+          fi
+          if [[ $REPO_CANDIDATE = true && $GITHUB_RUN_ATTEMPT != "$UPLOAD_ATTEMPT" ]]; then
+            echo 'A repository candidate must be attested in its upload attempt' >&2
+            exit 2
           fi
 
       - name: The set, from this run's build job
+        id: download-set
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: set-${{ needs.build.outputs.set }}
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
           path: set
+          digest-mismatch: error
 
       - name: Only the runner's regular files and directories in set/
         run: |
@@ -311,17 +347,22 @@ jobs:
     env:
       SET: ${{ needs.build.outputs.set }}
       ARTIFACT_ID: ${{ needs.build.outputs.artifact-id }}
+      ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
+      UPLOAD_ATTEMPT: ${{ needs.build.outputs.upload-attempt }}
       SET_DIR: /tmp/arch-repo-set
       PF_PKGBUILD: /tmp/arch-repo-PKGBUILD
     outputs:
       artifact-id: ${{ steps.verified.outputs.artifact-id }}
+      artifact-digest: ${{ steps.verified.outputs.artifact-digest }}
+      upload-attempt: ${{ steps.verified.outputs.upload-attempt }}
     steps:
-      - name: Require a decimal set and one positive decimal artifact ID
+      - name: Require the original set upload identity
         id: validate-set
         run: |
           set -euo pipefail
-          if ! [[ $SET =~ ^[0-9]+$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
-            echo 'Expected a decimal set number and one positive decimal artifact ID' >&2
+          if ! [[ $SET =~ ^[1-9][0-9]*$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ &&
+                  $UPLOAD_ATTEMPT =~ ^[1-9][0-9]*$ && $ARTIFACT_DIGEST =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Invalid or missing set upload identity; dispatch a fresh build' >&2
             exit 2
           fi
 
@@ -345,10 +386,15 @@ jobs:
         id: provenance
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO_CANDIDATE: ${{ inputs.kind == 'candidate' && inputs.signing == 'repo' }}
         run: |
           set -euo pipefail
+          attempt=(--run-attempt "$GITHUB_RUN_ATTEMPT")
+          if [[ $REPO_CANDIDATE = true ]]; then
+            attempt=(--exact-attempt --run-attempt "$UPLOAD_ATTEMPT")
+          fi
           bin/verify-provenance.sh --repo "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" --commit "$GITHUB_SHA" "$SET_DIR"
+            "${attempt[@]}" --commit "$GITHUB_SHA" "$SET_DIR"
           printf 'Verified provenance for set %s, artifact %s\n' "$SET" "$ARTIFACT_ID"
 
       - name: Read the pinned Plasma Fusion PKGBUILD as text
@@ -407,11 +453,15 @@ jobs:
           check_tag 'Plasma Fusion' https://github.com/archledger/plasma-fusion.git \
             "$PF_TAG" "$PF_COMMIT"
 
-      - name: Pass on the artifact ID only after verification has passed
+      - name: Pass on the upload identity only after verification has passed
         id: verified
         run: |
           set -euo pipefail
-          printf 'artifact-id=%s\n' "$ARTIFACT_ID" >>"$GITHUB_OUTPUT"
+          {
+            printf 'artifact-id=%s\n' "$ARTIFACT_ID"
+            printf 'artifact-digest=%s\n' "$ARTIFACT_DIGEST"
+            printf 'upload-attempt=%s\n' "$UPLOAD_ATTEMPT"
+          } >>"$GITHUB_OUTPUT"
 
   publish-throwaway:
     name: "publish-throwaway"
@@ -501,18 +551,22 @@ jobs:
     env:
       SET: ${{ needs.build.outputs.set }}
       ARTIFACT_ID: ${{ needs.verify-set.outputs.artifact-id }}
+      ARTIFACT_DIGEST: ${{ needs.verify-set.outputs.artifact-digest }}
+      UPLOAD_ATTEMPT: ${{ needs.verify-set.outputs.upload-attempt }}
+      BUILD_INPUTS: ${{ toJSON(inputs) }}
       SET_DIR: /tmp/arch-repo-set
       SIGNED_DIR: /tmp/arch-repo-signed
       DB: >-
         ${{ inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta'
             || 'plasma-fusion-full-candidates' }}
     steps:
-      - name: Require a decimal set and one positive decimal artifact ID
+      - name: Require the verified set upload identity
         id: validate-set
         run: |
           set -euo pipefail
-          if ! [[ $SET =~ ^[0-9]+$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]; then
-            echo 'Expected a decimal set number and one positive decimal artifact ID' >&2
+          if ! [[ $SET =~ ^[1-9][0-9]*$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ &&
+                  $UPLOAD_ATTEMPT =~ ^[1-9][0-9]*$ && $ARTIFACT_DIGEST =~ ^[0-9a-f]{64}$ ]]; then
+            echo 'Invalid or missing set upload identity; dispatch a fresh build' >&2
             exit 2
           fi
 
@@ -555,7 +609,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
-          bin/publish-candidates.sh --repo "$GITHUB_REPOSITORY" --db "$DB" "$SIGNED_DIR"
+          bin/publish-candidates.sh --repo "$GITHUB_REPOSITORY" --db "$DB" --keys-dir keys
+          "$SIGNED_DIR"
 
   report:
     name: "report"
