@@ -123,6 +123,15 @@ def may_prune(args, releases: str, remote: dict, asset: dict, old: Manifest) -> 
             verify_record(args.keys_dir, record, signature)
             signed = decode(record.read_bytes())
         database = remote[f"set-{old.set}.db"]
+        # Database aliases move to the next set. Package signatures stay bound
+        # to this set until cleanup deletes them, before their packages.
+        for pkg in old.packages:
+            signature_name = f"{pkg.file}.sig"
+            expected = signed["signed_files_sha256"][signature_name]
+            uploaded = remote.get(signature_name)
+            if uploaded is not None and (uploaded["state"] != "uploaded"
+                                         or uploaded["digest"] != f"sha256:{expected}"):
+                return False
         return (signed["repository"] == args.repo and signed["set"] == old.set
                 and asset["digest"] == f"sha256:{signed['manifest_sha256']}"
                 and database["state"] == "uploaded"

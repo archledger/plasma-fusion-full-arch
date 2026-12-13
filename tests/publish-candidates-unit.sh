@@ -519,12 +519,14 @@ for incomplete in "$kwin_162" "$kwin_162.sig" "$db.db.sig" "$db.files" "$current
 done
 echo "  OK packages and aliases must finish before advancing current or pruning"
 
-for broken in set-161.json artifact-161.json.sig artifact-161.json; do
+for broken in set-161.json artifact-161.json.sig artifact-161.json "$kwin_161.sig"; do
   (
     export FAKE_RELEASE=$work/untrusted
     cp -R "$work/remote" "$FAKE_RELEASE"
     if [[ $broken == artifact-161.json ]]; then
       rm "$FAKE_RELEASE/$broken"
+    elif [[ $broken == "$kwin_161.sig" ]]; then
+      cp "$six/$kwin_162.sig" "$FAKE_RELEASE/$broken"
     elif [[ $broken == *.sig ]]; then
       cp "$FAKE_RELEASE/artifact-160.json.sig" "$FAKE_RELEASE/$broken"
     else
