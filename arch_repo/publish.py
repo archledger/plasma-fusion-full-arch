@@ -179,6 +179,25 @@ def check_packages(directory: Path, manifest: Manifest, entries: dict[str, Path]
     return info
 
 
+def package_source(sources: Sources, name: str) -> Source:
+    """The source a set's package NAME is built from: the fork for kwin-fusion, the recipes for
+    plasma-fusion-full, Plasma Fusion for the seven."""
+    return (sources.kwin if name == "kwin-fusion"
+            else sources.recipes if name == "plasma-fusion-full" else sources.plasma_fusion)
+
+
+def check_xdata(file: str, fields: dict[str, list[str]], source: Source, recipes: str,
+                number: object) -> None:
+    """The package FILE's .PKGINFO FIELDS record its SOURCE, the RECIPES commit and the set
+    NUMBER, each in exactly one xdata line: source=<repo>@<commit>, recipes=<commit>, set=<N>."""
+    for key, expected in (("source", f"{source.repo}@{source.commit}"), ("recipes", recipes),
+                          ("set", str(number))):
+        prefix = f"{key}="
+        values = [v for v in fields["xdata"] if v.startswith(prefix)]
+        if values != [prefix + expected]:
+            raise ValueError(f"{file}: .PKGINFO xdata must record {prefix}{expected}")
+
+
 def rule(function: str, *args: str) -> str:
     return run_output(["bash", "-c", 'source "$1"; shift; "$@"', "rules",
                        str(ROOT / "lib/rules.sh"), function, *args]).decode().strip()
@@ -196,14 +215,19 @@ def request_sources(inputs: dict) -> Sources:
     return src
 
 
-def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str) -> None:
+def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str,
+                  image_ref: Path = ROOT / "image.ref") -> None:
+    """The set against its request INPUTS, set NUMBER and build RUN_URL. IMAGE_REF holds the
+    image pin at the build workflow commit: this checkout's image.ref in the build run itself, the
+    pin at the run's head SHA for a later promotion (bin/promote.sh), whose checkout may have
+    moved on."""
     if not isinstance(inputs, dict):
         raise ValueError("inputs must be a JSON object")
     if str(manifest.set) != number:
         raise ValueError("set number differs from the request")
     if manifest.run_url != run_url:
         raise ValueError("set.json run_url differs from the trusted build run URL")
-    if manifest.image != text(ROOT / "image.ref").strip():
+    if manifest.image != text(image_ref).strip():
         raise ValueError("set.json image differs from image.ref at the workflow commit")
     if manifest.approval:
         raise ValueError("set.json approval must be empty for a new build")
@@ -212,6 +236,14 @@ def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str) -
             raise ValueError(f"{key} differs from the request")
     if manifest.kind == "candidate" and manifest.signing == "repo" and not inputs.get("pf_tag"):
         raise ValueError("a repository candidate requires pf_tag")
+    # R28: a rebuild names the live set it rebuilds. GitHub omits an unsent input whose default
+    # is "" (R26), so a candidate's live_set is absent or blank.
+    live_set = inputs.get("live_set", "")
+    if manifest.kind == "rebuild":
+        if not (isinstance(live_set, str) and DECIMAL.fullmatch(live_set)):
+            raise ValueError("a rebuild requires live_set, the number of the live set it rebuilds")
+    elif live_set != "":
+        raise ValueError("live_set is only for a rebuild")
     if manifest.sources != request_sources(inputs):
         raise ValueError("source commits, repositories or tags differ from the request")
 
@@ -220,7 +252,7 @@ def check(args) -> int:
     entries = files(args.setdir)
     manifest = load(text(args.setdir / "set.json"))
     inputs = json.loads(text(args.inputs), object_pairs_hook=no_repeated_keys)
-    check_request(manifest, inputs, args.set, args.run_url)
+    check_request(manifest, inputs, args.set, args.run_url, args.image_ref)
     expected_sources = manifest.sources
     names, pf = static_names_and_version(text(args.pf_pkgbuild_text))
     if set(names) != set(SET_NAMES) - {"kwin-fusion", "plasma-fusion-full"}:
@@ -236,16 +268,8 @@ def check(args) -> int:
         want_version = f"{kwin if p.name == 'kwin-fusion' else pf}-{manifest.set}"
         if p.version != want_version:
             raise ValueError(f"{p.file}: pkgver differs from expected {want_version}")
-        source = (expected_sources.kwin if p.name == "kwin-fusion"
-                  else expected_sources.recipes if p.name == "plasma-fusion-full"
-                  else expected_sources.plasma_fusion)
-        for key, expected in (("source", f"{source.repo}@{source.commit}"),
-                              ("recipes", expected_sources.recipes.commit),
-                              ("set", args.set)):
-            prefix = f"{key}="
-            values = [v for v in info[p.name]["xdata"] if v.startswith(prefix)]
-            if values != [prefix + expected]:
-                raise ValueError(f"{p.file}: .PKGINFO xdata must record {prefix}{expected}")
+        check_xdata(p.file, info[p.name], package_source(expected_sources, p.name),
+                    expected_sources.recipes.commit, args.set)
 
     pins = manifest.pins
     low, high = pins["bounds"]
@@ -305,8 +329,11 @@ def write_record(args) -> int:
 
 
 def prepare_sign(args) -> int:
+    """A candidate for its candidates database. The live database is prepared only by
+    arch_repo.livegate, which sign-set.sh runs with the live baseline (R24)."""
     if args.db == DB_LIVE:
-        raise ValueError("live database signing is disabled until live publication is enabled")
+        raise ValueError("the live database is signed only through the live gate "
+                         "(sign-set.sh --live-baseline or --first)")
     entries = files(args.setdir)
     data = regular(args.setdir / "set.json").read_bytes()
     manifest = load(data.decode())
@@ -338,6 +365,8 @@ def main() -> int:
     check_set.add_argument("--pf-pkgbuild-text", type=Path, required=True)
     check_set.add_argument("--set", required=True)
     check_set.add_argument("--run-url", required=True, help="the trusted build workflow run URL")
+    check_set.add_argument("--image-ref", type=Path, default=ROOT / "image.ref",
+                           help="the image pin at the build workflow commit (default: image.ref)")
     check_set.add_argument("setdir", type=Path)
     check_set.set_defaults(action=check, error_code=2)
 

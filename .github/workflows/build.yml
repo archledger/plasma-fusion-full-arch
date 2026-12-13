@@ -19,7 +19,12 @@
 #   returned by build; also verifies both release tags for a rebuild (ruling R22).
 # - publish-throwaway / publish-repo: on main in repo-signing, download that same verified ID
 #   before signing. The key is scoped to the repository signing step; the release token is passed
-#   only to the publish script. Rebuilds stop until live publication is implemented.
+#   only to the steps that read or publish releases.
+# - publish-repo publishes a candidate to the candidates prerelease. A rebuild (a Qt rebuild of
+#   live's own signed sources, R24) goes to live: holding arch-repo-publish from its first step
+#   through publish-live.sh, it checks live and [extra] again right before signing
+#   (bin/check-rebuild.sh, without the key), signs the live database with the verified baseline,
+#   and publishes the latest live release. Neither the dispatch nor verify-set decides it.
 #
 # R, the set number and every package's pkgrel, is the run number + 100 (PKGREL_BASE). The run's
 # name carries the request, which the watch reads to find a build already asked for:
@@ -29,6 +34,14 @@
 #     -f target=testing -f signing=repo -f kwin_tag=v6.8.5-pf1 -f kwin_commit=<40 hex> \
 #     -f pf_commit=<40 hex> -f pf_tag=v0.9.1 [-f recipes_commit=<40 hex>] \
 #     [-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2']
+#
+# A rebuild names live's tags and commits, live's recipes commit, the live set it rebuilds and
+# [extra]'s version of every live Qt module:
+#
+#   gh workflow run build.yml -R archledger/plasma-fusion-full-arch -f kind=rebuild \
+#     -f target=extra -f signing=repo -f kwin_tag=<live's> -f kwin_commit=<live's> \
+#     -f pf_tag=<live's> -f pf_commit=<live's> -f recipes_commit=<live's> -f live_set=<P> \
+#     -f expect='<every live Qt module>=<its [extra] version>'
 
 name: build
 run-name: >-
@@ -78,6 +91,10 @@ on:
         description: "Versions the build root must have: NAME=VERSION, sorted, single-spaced"
         type: string
         default: ""
+      live_set:
+        description: "A rebuild: the live set number it rebuilds (empty for a candidate)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -121,11 +138,23 @@ jobs:
       - name: The commits (the recipes from recipes.ref unless the request names them)
         id: commits
         env:
+          KIND: ${{ inputs.kind }}
+          LIVE_SET: ${{ inputs.live_set }}
           KWIN_COMMIT: ${{ inputs.kwin_commit }}
           PF_COMMIT: ${{ inputs.pf_commit }}
           RECIPES_COMMIT: ${{ inputs.recipes_commit }}
         run: |
           set -euo pipefail
+          # A rebuild names the live set it rebuilds; GitHub omits a candidate's (R26, R28).
+          if [[ $KIND = rebuild ]]; then
+            if ! [[ $LIVE_SET =~ ^[1-9][0-9]*$ ]]; then
+              echo 'A rebuild needs live_set, the number of the live set it rebuilds' >&2
+              exit 2
+            fi
+          elif [ -n "$LIVE_SET" ]; then
+            echo 'live_set is only for a rebuild' >&2
+            exit 2
+          fi
           recipes=${RECIPES_COMMIT:-$(cat recipes.ref)}
           # Checked here too, before a checkout could follow a branch name instead.
           for c in "$KWIN_COMMIT" "$PF_COMMIT" "$recipes"; do
@@ -543,11 +572,15 @@ jobs:
       run:
         shell: bash
     environment: repo-signing
+    # Held from the live check through publish-live.sh: no other publication changes live between
+    # them (R24).
     concurrency:
       group: arch-repo-publish
       cancel-in-progress: false
     permissions:
-      contents: write # Publish assets to the candidates prerelease.
+      contents: write # Publish assets to the candidates prerelease, or a live release.
+    outputs:
+      live-status: ${{ steps.publish-live.outputs.status }}
     env:
       SET: ${{ needs.build.outputs.set }}
       ARTIFACT_ID: ${{ needs.verify-set.outputs.artifact-id }}
@@ -556,8 +589,11 @@ jobs:
       BUILD_INPUTS: ${{ toJSON(inputs) }}
       SET_DIR: /tmp/arch-repo-set
       SIGNED_DIR: /tmp/arch-repo-signed
+      LIVE_BASELINE: /tmp/arch-repo-live-baseline
+      # Grouped, so the choice does not depend on how && and || bind.
       DB: >-
-        ${{ inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta'
+        ${{ (inputs.kind == 'rebuild' && 'plasma-fusion-full')
+            || (inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta')
             || 'plasma-fusion-full-candidates' }}
     steps:
       - name: Require the verified set upload identity
@@ -586,22 +622,36 @@ jobs:
           path: /tmp/arch-repo-set
           digest-mismatch: error
 
-      - name: Refuse live publication until Task 10
-        id: refuse-rebuild
+      - name: Check the rebuild against live and Arch's extra again, right before signing
+        id: rebuild-check
         if: ${{ inputs.kind == 'rebuild' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          echo 'The rebuild passed verification; live publication is disabled until Task 10' >&2
-          exit 2
+          # Under arch-repo-publish, without the key: the current live release and its signed
+          # baseline, live_set, live's sources and tags, both owner tags, the Qt-only failure,
+          # expect against [extra] and the rebuilt set's resolution (arch_repo/livecheck.py).
+          request=$(mktemp)
+          trap 'rm -f -- "$request"' EXIT
+          printf '%s\n' "$BUILD_INPUTS" >"$request"
+          run_url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          bin/check-rebuild.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys --inputs "$request" \
+            --set "$SET" --run-url "$run_url" "$SET_DIR" "$LIVE_BASELINE"
 
-      - name: Sign the candidate with the repository key
+      - name: Sign the set with the repository key
         id: sign
-        if: ${{ inputs.kind == 'candidate' }}
         env:
           ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
-        run: >-
-          bin/sign-set.sh --db "$DB" --key-env ARCH_REPO_SIGNING_KEY --keys-dir keys
-          "$SET_DIR" "$SIGNED_DIR"
+          KIND: ${{ inputs.kind }}
+        run: |
+          set -euo pipefail
+          # A rebuild signs the live database against the baseline just checked; sign-set.sh
+          # verifies it again before it reads the key.
+          live=()
+          if [[ $KIND = rebuild ]]; then live=(--live-baseline "$LIVE_BASELINE"); fi
+          bin/sign-set.sh --db "$DB" --key-env ARCH_REPO_SIGNING_KEY --keys-dir keys \
+            "${live[@]}" "$SET_DIR" "$SIGNED_DIR"
 
       - name: Publish to the candidates prerelease
         id: publish
@@ -611,6 +661,45 @@ jobs:
         run: >-
           bin/publish-candidates.sh --repo "$GITHUB_REPOSITORY" --db "$DB" --keys-dir keys
           "$SIGNED_DIR"
+
+      - name: Publish the rebuild as the latest live release
+        id: publish-live
+        if: ${{ inputs.kind == 'rebuild' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The live set the check verified under this lock, from the baseline it wrote and
+          # sign-set.sh verified again: publish-live.sh refuses unless it is still the newest
+          # live release (R40). A rebuild never uses --first: it needs a live set.
+          previous=$(python -P -c 'import json, sys; print(json.load(open(sys.argv[1]))["set"])' \
+            "$LIVE_BASELINE/set.json")
+          status=0
+          bin/publish-live.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys \
+            --previous "$previous" "$SIGNED_DIR" || status=$?
+          # The report job words its issue by this status: the runner keeps a failed step's
+          # outputs, and a failed job's.
+          echo "status=$status" >>"$GITHUB_OUTPUT"
+          # Exit 6 and 13 are not refusals: live may have changed (bin/publish-live.sh --help).
+          # The signed output lives only in this job, and a rerun signs again with new
+          # signature bytes, which a draft or a published live-R would not match.
+          # README.md, "Recovering a rebuild's publication", gives the commands.
+          fresh="then dispatch a fresh rebuild: rerunning this job signs again"
+          case $status in
+            0) echo "Published set $SET as the latest live release." ;;
+            2) echo "Live publication of set $SET was refused; no published release changed." \
+              "Remove any draft live-$SET (README: Recovering a rebuild's publication), $fresh." ;;
+            5) echo "The draft live-$SET differs from the signed set and stays a draft." \
+              "Remove it (README: Recovering a rebuild's publication), $fresh." ;;
+            6) echo "live-$SET may be published but is not verified. Check releases/latest" \
+              "and its set.json. If live-$SET is wrong, the owner restores live-$previous with" \
+              "gh release edit live-$previous --latest. Do not rerun this job: it signs again," \
+              "and publish-live.sh stops at a published live-$SET with other signatures." ;;
+            13) echo "live-$SET is published and verified; pruning old live releases failed." \
+              "Nothing needs undoing: the next live publication prunes again." ;;
+            *) echo "publish-live.sh exited $status: check live-$SET and releases/latest." ;;
+          esac >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
   report:
     name: "report"
@@ -636,12 +725,49 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KIND: ${{ inputs.kind }}
           TARGET: ${{ inputs.target }}
+          SET: ${{ needs.build.outputs.set }}
+          # The publish-live step's exit status, when it ran.
+          LIVE_STATUS: ${{ needs.publish-repo.outputs.live-status }}
         run: |
           set -euo pipefail
           body=$(mktemp)
           trap 'rm -f -- "$body"' EXIT
           run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          printf 'The Arch %s build for %s failed.\n\n[Run %s, attempt %s](%s/attempts/%s)\n' \
-            "$KIND" "$TARGET" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
-            "$run" "$GITHUB_RUN_ATTEMPT" >"$body"
-          bin/report.sh open "build-$KIND-$TARGET" "Arch $KIND build failed for $TARGET" "$body"
+          title="Arch $KIND build failed for $TARGET"
+          text="The Arch $KIND build for $TARGET failed."
+          # When the publish-live step ran, the build passed: say how far live publication got.
+          # After 6 or 13 live may have changed, so neither is a failed build or a refusal.
+          recover="README.md, \"Recovering a rebuild's publication\""
+          case $LIVE_STATUS in
+            '' | 0) ;;
+            2 | 5)
+              title="Arch $KIND for $TARGET: live publication of set $SET refused"
+              text="Live publication of set $SET was refused (publish-live exit $LIVE_STATUS)"
+              if [ "$LIVE_STATUS" = 2 ]; then
+                text+="; no published release changed. A draft live-$SET may remain: see $recover."
+              else
+                text+=": the draft live-$SET differs from the signed set and stays a draft."
+                text+=" See $recover."
+              fi
+              ;;
+            6)
+              title="Arch $KIND for $TARGET: set $SET may be published, not verified"
+              text="Set $SET may be published as live-$SET and is not verified (publish-live"
+              text+=" exit 6). Check releases/latest and its set.json; see $recover."
+              text+=" Do not rerun the job: it signs again."
+              ;;
+            13)
+              title="Arch $KIND for $TARGET: set $SET published and verified, pruning incomplete"
+              text="Set $SET is published as live-$SET and verified (publish-live exit 13);"
+              text+=" the follow-up, pruning old live releases, is incomplete."
+              text+=" The next live publication prunes again."
+              ;;
+            *)
+              title="Arch $KIND for $TARGET: publish-live exited $LIVE_STATUS"
+              text="The publish-live step exited $LIVE_STATUS for set $SET:"
+              text+=" check live-$SET and releases/latest."
+              ;;
+          esac
+          printf '%s\n\n[Run %s, attempt %s](%s/attempts/%s)\n' "$text" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$run" "$GITHUB_RUN_ATTEMPT" >"$body"
+          bin/report.sh open "build-$KIND-$TARGET" "$title" "$body"
