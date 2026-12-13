@@ -212,6 +212,14 @@ def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str) -
             raise ValueError(f"{key} differs from the request")
     if manifest.kind == "candidate" and manifest.signing == "repo" and not inputs.get("pf_tag"):
         raise ValueError("a repository candidate requires pf_tag")
+    # R28: a rebuild names the live set it rebuilds. GitHub omits an unsent input whose default
+    # is "" (R26), so a candidate's live_set is absent or blank.
+    live_set = inputs.get("live_set", "")
+    if manifest.kind == "rebuild":
+        if not (isinstance(live_set, str) and DECIMAL.fullmatch(live_set)):
+            raise ValueError("a rebuild requires live_set, the number of the live set it rebuilds")
+    elif live_set != "":
+        raise ValueError("live_set is only for a rebuild")
     if manifest.sources != request_sources(inputs):
         raise ValueError("source commits, repositories or tags differ from the request")
 

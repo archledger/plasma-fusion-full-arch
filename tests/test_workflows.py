@@ -9,6 +9,7 @@ its kind (KINDS) that it did not examine, so it cannot pass vacuously once that 
 CheckSelfTest feeds the checks synthetic workflows to show that each one catches what it is for.
 """
 
+import os
 import re
 import shlex
 import subprocess
@@ -1105,6 +1106,31 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                 self.assertEqual(perms.get("attestations"), "read", name)
             if re.search(r"\bgh\s+(?:run\s+download|api\b[^\n]*actions/runs/)", scripts):
                 self.assertEqual(perms.get("actions"), "read", name)
+
+    def test_live_set_is_an_input_of_rebuilds_only(self):
+        # R28: a string input, default "", so GitHub omits it when unsent (R26); the build job
+        # refuses a rebuild without a positive decimal and a candidate with any value, early.
+        doc = next(wf.doc for wf in self.workflows if wf.name == BUILD_WORKFLOW)
+        inputs = doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]
+        self.assertEqual({k: v for k, v in inputs["live_set"].items() if k != "description"},
+                         {"type": "string", "default": ""})
+        commits = self.step(self.job("build"), "commits")
+        self.assertEqual({k: commits["env"][k] for k in ("KIND", "LIVE_SET")},
+                         {"KIND": "${{ inputs.kind }}", "LIVE_SET": "${{ inputs.live_set }}"})
+        self.assert_required(commits)
+        with tempfile.TemporaryDirectory() as tmp:
+            for kind, live_set, status in (
+                ("rebuild", "157", 0), ("rebuild", "", 2), ("rebuild", "0", 2),
+                ("rebuild", "0157", 2), ("rebuild", "157 ", 2), ("rebuild", "x", 2),
+                ("candidate", "", 0), ("candidate", "157", 2), ("candidate", " ", 2),
+            ):
+                with self.subTest(kind=kind, live_set=live_set):
+                    env = {"KIND": kind, "LIVE_SET": live_set, "KWIN_COMMIT": SHA,
+                           "PF_COMMIT": SHA, "RECIPES_COMMIT": "", "PATH": os.environ["PATH"],
+                           "GITHUB_OUTPUT": str(Path(tmp) / "output")}
+                    result = subprocess.run(["bash", "-c", commits["run"]], cwd=ROOT, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
 
     def test_report_uses_issues_write_only_after_a_build_workflow_failure(self):
         report = self.job("report")

@@ -39,6 +39,47 @@ bash tests/make-fixture-set.sh "$setdir"
 run_check 0 ''
 echo "  OK requested set"
 
+# R28: live_set belongs to a rebuild. A candidate's is absent (GitHub omits an unsent input whose
+# default is "") or blank.
+cp "$work/inputs.json" "$work/request.json"
+for live_set in '"157"' '"x"' '157'; do
+  sed "s/}\$/, \"live_set\": $live_set}/" "$work/request.json" >"$work/inputs.json"
+  run_check 2 'live_set'
+done
+sed 's/}$/, "live_set": ""}/' "$work/request.json" >"$work/inputs.json"
+run_check 0 ''
+mv "$work/request.json" "$work/inputs.json"
+echo "  OK a candidate's live_set is absent or blank"
+
+# A rebuild's live_set is required: the number of the live set it rebuilds.
+python - "$work/rebuild.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path("tests/fixtures/set-157.json").read_text())
+manifest.update(kind="rebuild", target="extra", built_from="tag")
+Path(sys.argv[1]).write_text(json.dumps(manifest))
+PY
+mkdir "$work/rebuild"
+FIXTURE_JSON=$work/rebuild.json bash tests/make-fixture-set.sh "$work/rebuild/set"
+candidate=$setdir
+setdir=$work/rebuild/set
+cp "$work/inputs.json" "$work/request.json"
+for live_set in omitted '""' '"0"' '"0157"' '"x"' '157'; do
+  if [ "$live_set" = omitted ]; then
+    cp "$work/rebuild/inputs.json" "$work/inputs.json"
+  else
+    sed "s/}\$/, \"live_set\": $live_set}/" "$work/rebuild/inputs.json" >"$work/inputs.json"
+  fi
+  run_check 2 'live_set'
+done
+sed 's/}$/, "live_set": "157"}/' "$work/rebuild/inputs.json" >"$work/inputs.json"
+run_check 0 ''
+mv "$work/request.json" "$work/inputs.json"
+setdir=$candidate
+echo "  OK a rebuild requires a positive decimal live_set"
+
 cp "$setdir/set.json" "$work/requested-set.json"
 cp "$work/inputs.json" "$work/request.json"
 sed 's/"v0.9.1"/null/' "$work/requested-set.json" >"$setdir/set.json"

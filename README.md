@@ -208,9 +208,20 @@ gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
 candidate the tag need not exist yet. A repository-key candidate also needs the intended
 `pf_tag`, `v` followed by the static PKGBUILD version at `pf_commit`. The build uses the commit
 even if that tag does not exist yet. To override `recipes.ref`, add `-f recipes_commit=<40 hex>`.
-A rebuild (`kind=rebuild`) needs both signed tags, target `extra` and `signing=repo`.
 `expect` (`-f expect='qt6-base=6.12.2 qt6-declarative=6.12.2'`) names versions the build root
 must have; a mirror behind them fails the build, and the next watch asks again.
+
+A rebuild (`kind=rebuild`) rebuilds the live set's own source after Arch moves Qt. It needs
+target `extra`, `signing=repo`, live's two signed tags and three commits, and `live_set`, the
+number of the live set it rebuilds. Its `expect` gives `[extra]`'s version of every Qt module
+the live set pins. The build job refuses a rebuild without `live_set` and a candidate with one.
+
+```sh
+gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
+  -f kind=rebuild -f target=extra -f signing=repo -f live_set=<P> \
+  -f kwin_tag=<live's> -f kwin_commit=<live's> -f pf_tag=<live's> -f pf_commit=<live's> \
+  -f recipes_commit=<live's> -f expect='<each live Qt module>=<its [extra] version>'
+```
 
 ## Building a set
 

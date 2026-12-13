@@ -78,6 +78,10 @@ on:
         description: "Versions the build root must have: NAME=VERSION, sorted, single-spaced"
         type: string
         default: ""
+      live_set:
+        description: "A rebuild: the live set number it rebuilds (empty for a candidate)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -121,11 +125,23 @@ jobs:
       - name: The commits (the recipes from recipes.ref unless the request names them)
         id: commits
         env:
+          KIND: ${{ inputs.kind }}
+          LIVE_SET: ${{ inputs.live_set }}
           KWIN_COMMIT: ${{ inputs.kwin_commit }}
           PF_COMMIT: ${{ inputs.pf_commit }}
           RECIPES_COMMIT: ${{ inputs.recipes_commit }}
         run: |
           set -euo pipefail
+          # A rebuild names the live set it rebuilds; GitHub omits a candidate's (R26, R28).
+          if [[ $KIND = rebuild ]]; then
+            if ! [[ $LIVE_SET =~ ^[1-9][0-9]*$ ]]; then
+              echo 'A rebuild needs live_set, the number of the live set it rebuilds' >&2
+              exit 2
+            fi
+          elif [ -n "$LIVE_SET" ]; then
+            echo 'live_set is only for a rebuild' >&2
+            exit 2
+          fi
           recipes=${RECIPES_COMMIT:-$(cat recipes.ref)}
           # Checked here too, before a checkout could follow a branch name instead.
           for c in "$KWIN_COMMIT" "$PF_COMMIT" "$recipes"; do

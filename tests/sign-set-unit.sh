@@ -113,6 +113,16 @@ for invalid in ARTIFACT_ID=0 ARTIFACT_ID=1,2 UPLOAD_ATTEMPT= ARTIFACT_DIGEST=aa 
   (export "${invalid?}"; sign 2 '' "${repo_args[@]}" "$work/bad-input")
   test ! -e "$work/bad-input"
 done
+# R28: live_set is a rebuild's input. A candidate's is absent or blank (GitHub omits an unsent
+# input whose default is ""), never a number.
+for live_set in '"157"' '"0"' '157'; do
+  BUILD_INPUTS="${BUILD_INPUTS%\}}, \"live_set\": $live_set}" \
+    sign 2 'live_set' "${repo_args[@]}" "$work/bad-input"
+  test ! -e "$work/bad-input"
+done
+BUILD_INPUTS="${BUILD_INPUTS%\}}, \"live_set\": \"\"}" \
+  sign 0 '' "${repo_args[@]}" "$work/blank-live-set"
+rm -rf -- "$work/blank-live-set"
 sign 0 '' "${repo_args[@]}" "$work/repo"
 test ! -e "$work/repo/trial-key-157.asc"
 gpg --batch --verify "$work/repo/$db.db.sig" "$work/repo/$db.db" >"$work/gpg" 2>&1
