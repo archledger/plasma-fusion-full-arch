@@ -9,7 +9,8 @@ set -euo pipefail
 # from tests/fixtures/set-157.json or, when FIXTURE_JSON names one, another manifest written in its
 # form (its packages at pkgrel 157). kwin-fusion pins each Qt module at its built_against version,
 # and plasma-fusion depends on plain qt6-declarative, as the real set 103 does. OUT's parent gets
-# inputs.json, the dispatch inputs that request the set.
+# inputs.json, the dispatch inputs that request the set. FIXTURE_DEPENDS, space-separated
+# PACKAGE:DEP words, adds the dependency DEP to the package PACKAGE.
 
 python - "$@" <<'PY'
 import hashlib
@@ -107,6 +108,10 @@ with tempfile.TemporaryDirectory() as work:
                 if mutation == "missing-epoch" and member == "bluedevil":
                     word = "bluedevil>=6.8.80"
                 fields.append(("conflict", word))
+        for spec in os.environ.get("FIXTURE_DEPENDS", "").split():
+            package, dep = spec.split(":", 1)
+            if package == name:
+                fields.append(("depend", dep))
         info.write_text("".join(f"{key} = {value}\n" for key, value in fields))
         path = out / p["file"]
         subprocess.run(["bsdtar", "-cf", str(path.resolve()), "--zstd",

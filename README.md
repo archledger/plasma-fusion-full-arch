@@ -410,6 +410,91 @@ rerun can resume nothing; the step summary of `publish-live` says what to do ins
 - Exit 13: `live-<R>` is published and verified, and only pruning failed. Nothing needs undoing;
   the next live publication prunes again, or a maintainer deletes the old releases by hand.
 
+### Promoting a candidate
+
+A promotion publishes the very packages the lanes tested, without rebuilding them:
+
+```sh
+bin/promote.sh --repo OWNER/NAME --set N --keys-dir DIR --approval AFILE \
+  [--first-promote N] [--key-env VAR] [--server-root URL] OUTDIR
+```
+
+It runs as root (the probes run `pacman -Sy`) under `arch-repo-publish`, which its caller holds
+through `publish-live.sh`. Every check below runs before the key is touched. The watch's earlier
+decision authorizes nothing: everything is read again (`arch_repo/promote.py`).
+
+1. `set-N.json` from `candidates` must describe a repository-key candidate N. A throwaway set
+   exits 2.
+2. The verified upload (exit 7, or 10 when the artifact is confirmed expired or gone):
+   - `artifact-N.json` is signed by the pinned key, with exactly Task 9's fields, types and
+     canonical form. It binds this repository, set N, the hashes of `set-N.json` and
+     `set-N.db`, and the run in `set.json`'s `run_url`.
+   - Its request agrees with `set.json` and names `pf_tag`, never backfilled: `v` followed by the
+     static PKGBUILD's version at the Plasma Fusion commit. The recipes commit comes from the
+     verified `set.json`, never the current `recipes.ref`.
+   - The artifact by its signed ID alone, never by name: not expired, with the same ID, name,
+     digest, run, branch, workflow commit and repository. Then the signed run attempt, never the
+     latest: `build.yml` on `main`, `workflow_dispatch`, run number + 100 = N.
+   - Only `actions/artifacts/<ID>/zip` is downloaded. Its SHA-256 is checked before anything is
+     unpacked, and its `set.json` must be `set-N.json` byte for byte.
+   - An API error proves no expiry: it exits 7, not 10.
+3. Both of the owner's tags, the fork's and Plasma Fusion's, on the commits N was built from
+   (`bin/verify-tag.py`; exit 8).
+4. `bin/verify-provenance.sh --exact-attempt` for the signed run, attempt and workflow commit.
+   Then `bin/check-set.sh` on the unmodified artifact, with `--image-ref` set to the image pin
+   at the workflow commit, so a later `image.ref` bump does not matter. Either failing exits 7.
+5. Eligibility against a fresh read of live and `[extra]` (Task 11 rule 2):
+   - A `kde-unstable` set never reaches live.
+   - Live is the newest published `live-<P>`, GitHub's latest, verified against the pinned key.
+     Without live, no release may be latest, and `--first-promote` must name N. With live,
+     `--first-promote` is refused.
+   - N's own `set-N.db` resolves (not the current candidates alias).
+   - Each set's `records.tsv` is read at its own recipes commit. Only a name live alone needs may
+     be absent from `[extra]`.
+   - Exit 9 when `[extra]` lacks or has moved past a version N links. Plasma's
+     `plasma-workspace` must be at least `pins.plasma`, and N's records must not be stale.
+   - With live: neither `kwin-fusion` version may go down. An equal version needs live's exact
+     fork tag. N must be greater than live's set. And there must be a reason: a fork update,
+     other source commits, live unsatisfied in `[extra]`, or stale live records.
+6. Approval (exit 11). The required statuses are derived from N's sources and live, never taken
+   from AFILE:
+   - always `full-profile/arch` with description `set=<N>` on the fork commit (ruling R43; the
+     Arch lane posts it on each of a set's three source commits);
+   - for each source commit that differs from live's (all three on the first promotion),
+     `full-profile/arch` `set=<N>`, plus `full-profile/fedora` for the fork's and Plasma
+     Fusion's;
+   - `full-profile/fedora` on the fork commit for a fork update, even at the same commit.
+
+   Each `(repo, commit, context)` counts once. The newest status of each must be `success`, at
+   most 90 days old and not in the future. Task 11 rule 1 must derive the same list, the
+   fork commit's Arch status included.
+
+   AFILE, the watch's proposal, is a JSON list of `set.json` approval entries (`repo`, `commit`,
+   `context`, `state`, `description`, `target_url`, `created_at`). It must hold exactly those
+   statuses, field for field. Only they are written to the published `set.json`'s `approval`;
+   the rest of `set.json` is the artifact's.
+7. Last, live is read again and must not have changed.
+
+Live's owner tags are not checked again (ruling R44): live's `kwin-fusion` version comes from its
+signed package, and its tag text is bound to that package (`livegate.anchored_sources`).
+
+Only then does `promote.sh` run `sign-set.sh --db plasma-fusion-full` with the verified live
+baseline, or with `--first` for the first set, into OUTDIR. `publish-live.sh --previous P` (or
+`--first`) publishes it.
+
+The key is the armored private key in VAR, `ARCH_REPO_SIGNING_KEY` by default. Before any
+program starts, `promote.sh` takes VAR and `ARCH_REPO_SIGNING_KEY` out of the environment and
+never reads the key. Only `sign-set.sh` gets VAR back, once every check has passed.
+
+Other refusals exit 2: a usage error, a set not eligible, live unreadable, inconsistent or
+changed meanwhile, or a probe error. Only exit 0 leaves a signed OUTDIR.
+
+What to do after a refusal:
+
+- After 10, rule 7 rebuilds the set and its lanes run again.
+- After 11 for a status 90 days old, rerun that lane.
+- After 9, wait for `[extra]`, or relink as a new candidate built against `[extra]`.
+
 ## Asking Arch
 
 Two probes ask Arch's repositories what a set needs. Publication and the watch use their
@@ -529,7 +614,12 @@ run the container's real pacman as root, as the container does by default.
 a directory and a fake `curl`, with disposable keys and the real gpg. `tests/sign-set-unit.sh`
 runs the live gate the same way, as root, with a fake `gh`, a fake `bin/verify-tag.py` and tiny
 `[extra]` mirrors. A `gpg` and a `python` first on `PATH` record any key import and any process
-that saw the key's variable.
+that saw the key's variable. `tests/promote-unit.sh` runs `promote.sh` the same way, as root:
+- a fake `gh` and a fake `bin/verify-tag.py` serve the worlds of `tests/promote_world.py`;
+- the key's variable has a name no credential filter matches;
+- sentinels for `gh`, `bash`, `python`, `gpg`, `git`, `curl`, `pacman` and the other tools it
+  starts record any process that saw the key;
+- a shim records each `sign-set.sh` run.
 
 Every commit is signed and carries exactly one trailer, its author's `Signed-off-by`
 (`git commit -s`).
