@@ -61,6 +61,7 @@ only when their uploaded digests match the retained manifests for that database.
 the matching package's signature first and leaves replacements and unpaired signatures for
 maintainer review. Before pruning a repository-signed set, the publisher verifies its signed
 record against the archived manifest, database and remaining package signature digests.
+Each snapshot, record and record signature must have a unique name in the release inventory.
 Without that proof it keeps the packages. It protects the other database's current set and
 keeps trial packages if the trial key is incomplete or missing, or the other database has
 lost its `current` pointer.

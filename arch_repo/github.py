@@ -196,6 +196,7 @@ def candidates(args) -> None:
     release_id = positive_int(record["id"])
     assets = f"{releases}/{release_id}/assets?per_page=100"
     inventory = list(pages(assets))
+    name_counts = Counter(asset["name"] for asset in inventory)
     remote = {asset["name"]: asset for asset in inventory}
 
     current_name = f"current-{db}.json"
@@ -240,6 +241,12 @@ def candidates(args) -> None:
             if unknown_trial and old.signing == "throwaway":
                 continue
             if any(p.file in remote or f"{p.file}.sig" in remote for p in old.packages):
+                if old.signing == "repo":
+                    record_name = f"artifact-{old.set}.json"
+                    archive = (name, f"set-{old.set}.db", record_name, f"{record_name}.sig")
+                    if any(name_counts[item] != 1 for item in archive):
+                        print(f"Keeping set {old.set}: ambiguous archive", file=sys.stderr)
+                        continue
                 if not may_prune(args, releases, remote, asset, old):
                     print(f"Keeping set {old.set}: unverified archive", file=sys.stderr)
                     continue
@@ -292,7 +299,6 @@ def candidates(args) -> None:
         check_immutable([*immutable, *db_files, current], list(pages(assets)), required=True)
 
     superseded = old_packages.keys() - {p.file for p in manifest.packages}
-    name_counts = Counter(asset["name"] for asset in inventory)
     for name in sorted(superseded):
         sig_name = f"{name}.sig"
         package, signature = remote.get(name), remote.get(sig_name)

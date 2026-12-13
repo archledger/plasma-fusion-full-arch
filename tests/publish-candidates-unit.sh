@@ -53,7 +53,12 @@ if args[:2] == ["api", "repos/example/arch/releases/tags/candidates"]:
     print(json.dumps(dict(id=1, prerelease=True, draft=False, tag_name="candidates")))
 elif args[:2] == ["api", "repos/example/arch/releases/1/assets?per_page=100"]:
     assert "--paginate" in args and "--slurp" in args
-    print(json.dumps([[metadata(name, p) for name, p in assets]]))
+    page = [metadata(name, p) for name, p in assets]
+    if duplicate := os.getenv("DUPLICATE_ARCHIVE"):
+        other = dict(next(a for a in page if a["name"] == duplicate))
+        other.update(state="starter", digest=None, size=0)
+        page.insert(0, other)
+    print(json.dumps([page]))
 elif args[0] == "api" and "repos/example/arch/releases/assets/" in args[1]:
     name, p = by_id[int(args[1].rsplit("/", 1)[1])]
     if args[2:] == ["--method", "DELETE"]:
@@ -539,6 +544,18 @@ for broken in set-161.json artifact-161.json.sig artifact-161.json "$kwin_161.si
   )
 done
 echo "  OK unauthenticated archives do not authorize deletion"
+
+for name in artifact-161.json artifact-161.json.sig set-161.json set-161.db; do
+  (
+    export FAKE_RELEASE=$work/ambiguous
+    cp -R "$work/remote" "$FAKE_RELEASE"
+    DUPLICATE_ARCHIVE=$name run_publish 0 "$six"
+    test -s "$FAKE_RELEASE/$kwin_161"
+    test -s "$FAKE_RELEASE/$kwin_161.sig"
+    rm -rf "$FAKE_RELEASE"
+  )
+done
+echo "  OK duplicate signed archive names preserve the corresponding packages"
 
 for fault in other-current missing-current incomplete-key; do
   (
