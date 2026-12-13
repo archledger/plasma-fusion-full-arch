@@ -13,10 +13,12 @@ pkgname=(plasma-fusion plasma-fusion-decoration plasma-fusion-settings
 pkgver=0.9.1
 RECIPE
 
+# run_check EXPECTED WHY [OPTION...]: check-set.sh on $setdir with the extra OPTIONs.
 run_check() {
   local expected=$1 why=$2 status=0
+  shift 2
   bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
-    --set 157 --run-url "$run_url" "$setdir" >"$work/output" 2>&1 || status=$?
+    --set 157 --run-url "$run_url" "$@" "$setdir" >"$work/output" 2>&1 || status=$?
   if [ "$status" != "$expected" ] ||
     { [ -n "$why" ] && ! grep -Fq -- "$why" "$work/output"; }; then
     cat "$work/output" >&2
@@ -124,6 +126,17 @@ PY
   echo "  OK otherwise-valid $field cannot override the trusted build context"
 done
 mv "$work/requested-set.json" "$setdir/set.json"
+
+# --image-ref FILE (R44): a promotion passes the image pin at the build workflow commit, which
+# decides even after this checkout's image.ref has moved on.
+python -c 'import json, sys; print(json.load(open(sys.argv[1]))["image"])' "$setdir/set.json" \
+  >"$work/image-at-build.ref"
+printf 'docker.io/library/archlinux@sha256:%s\n' "$(printf 'e%.0s' {1..64})" \
+  >"$work/image-moved.ref"
+run_check 0 '' --image-ref "$work/image-at-build.ref"
+run_check 2 'set.json image differs' --image-ref "$work/image-moved.ref"
+echo "  OK --image-ref names the image pin at the build workflow commit"
+
 status=0
 bash bin/check-set.sh --inputs "$work/inputs.json" --pf-pkgbuild-text "$pkgbuild" \
   --set 157 "$setdir" >"$work/output" 2>&1 || status=$?

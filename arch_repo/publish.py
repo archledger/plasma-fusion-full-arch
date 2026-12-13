@@ -215,14 +215,19 @@ def request_sources(inputs: dict) -> Sources:
     return src
 
 
-def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str) -> None:
+def check_request(manifest: Manifest, inputs: dict, number: str, run_url: str,
+                  image_ref: Path = ROOT / "image.ref") -> None:
+    """The set against its request INPUTS, set NUMBER and build RUN_URL. IMAGE_REF holds the
+    image pin at the build workflow commit: this checkout's image.ref in the build run itself, the
+    pin at the run's head SHA for a later promotion (bin/promote.sh), whose checkout may have
+    moved on."""
     if not isinstance(inputs, dict):
         raise ValueError("inputs must be a JSON object")
     if str(manifest.set) != number:
         raise ValueError("set number differs from the request")
     if manifest.run_url != run_url:
         raise ValueError("set.json run_url differs from the trusted build run URL")
-    if manifest.image != text(ROOT / "image.ref").strip():
+    if manifest.image != text(image_ref).strip():
         raise ValueError("set.json image differs from image.ref at the workflow commit")
     if manifest.approval:
         raise ValueError("set.json approval must be empty for a new build")
@@ -247,7 +252,7 @@ def check(args) -> int:
     entries = files(args.setdir)
     manifest = load(text(args.setdir / "set.json"))
     inputs = json.loads(text(args.inputs), object_pairs_hook=no_repeated_keys)
-    check_request(manifest, inputs, args.set, args.run_url)
+    check_request(manifest, inputs, args.set, args.run_url, args.image_ref)
     expected_sources = manifest.sources
     names, pf = static_names_and_version(text(args.pf_pkgbuild_text))
     if set(names) != set(SET_NAMES) - {"kwin-fusion", "plasma-fusion-full"}:
@@ -360,6 +365,8 @@ def main() -> int:
     check_set.add_argument("--pf-pkgbuild-text", type=Path, required=True)
     check_set.add_argument("--set", required=True)
     check_set.add_argument("--run-url", required=True, help="the trusted build workflow run URL")
+    check_set.add_argument("--image-ref", type=Path, default=ROOT / "image.ref",
+                           help="the image pin at the build workflow commit (default: image.ref)")
     check_set.add_argument("setdir", type=Path)
     check_set.set_defaults(action=check, error_code=2)
 
