@@ -37,23 +37,41 @@ parents exist. Then every package is restamped at the set number (version and fi
 its pkgver from "pkgver" or kept. manifest.load reads the result, so it is a valid set.json.
 A RESOLUTION is {"ok": true, "unsatisfied": []} or {"ok": false, "unsatisfied": ["DEP", ...]}.
 
-Any other key, a missing one, a key given twice or a malformed value is a ValueError.
+Every value has its type, never another that reads alike:
+- R, a set number, is an integer from 101 (a JSON key "157" where a map is keyed by set);
+  a run's number and attempt are integers from 1. true and false are booleans, never 0 or "false".
+- <database> is a candidates database: plasma-fusion-full-candidates or plasma-fusion-full-beta.
+- Commits are 40 lowercase hex, repositories owner/name, tags tag names (tags.is_tag_name).
+- VERSION and discovery_floor are versions ([epoch:]pkgver[-pkgrel]), NAME a package name.
+- A status's state is error, failure, pending or success, the states GitHub's API documents.
+  Its description and target_url are text or null.
+- A run's status and conclusion are among those the REST API's runs filter lists. Only a
+  completed run has a conclusion, and a completed one always does.
+- Times are like now. Text (a reason, context, title, report key) is never empty.
+
+Any other key, a missing one, a key given twice or a value of another type is a ValueError.
+Its message starts with the field's name.
 """
 
 import json
+import re
 from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 
 from arch_repo.decide import Branch, Resolution, Run, Status, WatchState
-from arch_repo.manifest import Source, load, load_records, no_repeated_keys
-from arch_repo.publish import DECIMAL
-from arch_repo.tags import TagCheck
+from arch_repo.manifest import (
+    DB_BETA, DB_CANDIDATES, Source, load, load_records, no_repeated_keys,
+)
+from arch_repo.publish import DECIMAL, REPO, SHA
+from arch_repo.tags import TagCheck, is_tag_name
+from arch_repo.versions import NAME, upstream
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 STATE_DIR = FIXTURES / "state"
 FIELDS = tuple(f.name for f in fields(WatchState))
 TIME = "%Y-%m-%dT%H:%M:%SZ"
+_NAME = re.compile(NAME)
 
 
 def load_state(name: str, directory: Path = STATE_DIR) -> WatchState:
@@ -83,7 +101,8 @@ def _based(data: dict, read) -> dict:
 
 
 def state_of(data: dict, directory: Path = STATE_DIR) -> WatchState:
-    """The WatchState DATA describes (a state file's JSON)."""
+    """The WatchState DATA describes (a state file's JSON). A value that is not of its field's
+    type is a ValueError whose message starts with the field's name."""
     if not isinstance(data, dict):
         raise ValueError("a state is a JSON object")
     if "base" in data:
@@ -92,75 +111,204 @@ def state_of(data: dict, directory: Path = STATE_DIR) -> WatchState:
     if keys != set(FIELDS):
         raise ValueError(f"a state has exactly WatchState's fields: missing "
                          f"{sorted(set(FIELDS) - keys)}, not fields {sorted(keys - set(FIELDS))}")
-    about = data.get("about", [])
-    if not (isinstance(about, list) and all(isinstance(line, str) for line in about)):
-        raise ValueError("about is a list of lines")
-    candidates = {}
-    for spec in data["candidates"]:
-        m = manifest_of(spec)
-        if m.set in candidates:
-            raise ValueError(f"candidates: set {m.set} twice")
-        candidates[m.set] = m
-    statuses = {}
-    for entry in data["statuses"]:
-        s = _exactly(entry, ("repo", "commit", "context", "state", "description", "target_url",
-                             "created_at"), "a status")
-        key = (s.pop("repo"), s.pop("commit"), s.pop("context"))
-        if key in statuses:
-            raise ValueError(f"statuses: {key} twice: give only the newest")
-        _time(s["created_at"])
-        statuses[key] = Status(**s)
-    tags = {}
-    for entry in data["tags"]:
-        t = _exactly(entry, ("repo", "tag", "commit", "ok", "reason"), "a tag check")
-        key = (t["repo"], t["tag"], t["commit"])
-        if key in tags:
-            raise ValueError(f"tags: {key} twice")
-        tags[key] = TagCheck(t["ok"], t["reason"])
-    runs = []
-    for entry in data["runs"]:
-        r = _exactly(entry, ("title", "status", "conclusion", "created_at", "number", "attempt"),
-                     "a run")
-        _time(r["created_at"])
-        runs.append(Run(**r))
-    return WatchState(
-        now=_time(data["now"]),
-        live=None if data["live"] is None else manifest_of(data["live"]),
-        live_previous=None if data["live_previous"] is None else manifest_of(data["live_previous"]),
-        current=dict(data["current"]),
-        candidates=candidates,
-        binding_errors=_by_set(data["binding_errors"]),
-        acknowledged=set(data["acknowledged"]),
-        artifact_ok=_by_set(data["artifact_ok"]),
-        live_resolution=(None if data["live_resolution"] is None
-                         else _resolution(data["live_resolution"])),
-        first_promote=data["first_promote"],
-        candidate_resolution={n: _resolution(r)
-                              for n, r in _by_set(data["candidate_resolution"]).items()},
-        records_table={commit: load_records((FIXTURES / name).read_text(encoding="utf-8"))
-                       for commit, name in data["records_table"].items()},
-        extra_versions=dict(data["extra_versions"]),
-        testing_versions=dict(data["testing_versions"]),
-        statuses=statuses,
-        tags=tags,
-        branches=[Branch(**_exactly(b, ("name", "commit", "fork_ci_ok"), "a branch"))
-                  for b in data["branches"]],
-        discovery_floor=data["discovery_floor"],
-        pf_release=Source(**_exactly(data["pf_release"], ("repo", "commit", "tag"), "pf_release")),
-        runs=runs,
-        recipes_ref=data["recipes_ref"],
-        open_reports=set(data["open_reports"]),
-    )
+    _named("about", _list_of(_str), data.get("about", []))
+    return WatchState(**{name: _named(name, READERS[name], data[name]) for name in FIELDS})
+
+
+# --- Values: each reader returns its value as WatchState holds it, or raises ValueError ---
+
+def _named(name: str, read, value):
+    try:
+        return read(value)
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from None
+
+
+def _check(ok: bool, value, what: str):
+    if not ok:
+        raise ValueError(f"{value!r} is not {what}")
+    return value
+
+
+def _flag(value) -> bool:
+    return _check(type(value) is bool, value, "true or false")
+
+
+def _set_number(value) -> int:
+    return _check(type(value) is int and value >= 101, value, "a set number (an integer, 101 up)")
+
+
+def _count(value) -> int:
+    return _check(type(value) is int and value >= 1, value, "a positive integer")
+
+
+def _str(value) -> str:
+    return _check(isinstance(value, str), value, "a string")
+
+
+def _text(value) -> str:
+    return _check(isinstance(value, str) and value != "", value, "a non-empty string")
+
+
+def _commit(value) -> str:
+    return _check(isinstance(value, str) and SHA.fullmatch(value) is not None, value,
+                  "a full commit (40 lowercase hex)")
+
+
+def _repo(value) -> str:
+    return _check(isinstance(value, str) and REPO.fullmatch(value) is not None, value,
+                  "a repository (owner/name)")
+
+
+def _tag(value) -> str:
+    return _check(isinstance(value, str) and is_tag_name(value), value, "a tag name")
+
+
+def _version(value) -> str:
+    _check(isinstance(value, str), value, "a version")
+    upstream(value)  # ValueError for anything but [epoch:]pkgver[-pkgrel]
+    return value
+
+
+def _time_text(value) -> str:
+    _time(value)
+    return value
+
+
+def _time(value) -> datetime:
+    _check(isinstance(value, str), value, "a time like 2026-12-13T12:00:00Z")
+    return datetime.strptime(value, TIME).replace(tzinfo=timezone.utc)
+
+
+def _optional(read):
+    return lambda value: None if value is None else read(value)
+
+
+def _one_of(allowed: tuple[str, ...]):
+    return lambda value: _check(value in allowed, value, f"one of {list(allowed)}")
+
+
+def _list_of(read):
+    def reader(values) -> list:
+        _check(isinstance(values, list), values, "a list")
+        return [_named(f"[{i}]", read, value) for i, value in enumerate(values)]
+    return reader
+
+
+def _map(read_key, read_value):
+    def reader(d) -> dict:
+        _check(isinstance(d, dict), d, "an object")
+        return {read_key(key): _named(key, read_value, value) for key, value in d.items()}
+    return reader
+
+
+def _set_key(key: str) -> int:
+    """A set number as a JSON object's key: "157"."""
+    _check(DECIMAL.fullmatch(key) is not None and int(key) >= 101, key, "a set number (101 up)")
+    return int(key)
+
+
+def _record(fields: dict, make):
+    """An object with exactly FIELDS, each read by its reader, made into MAKE(**values)."""
+    def reader(entry):
+        _check(isinstance(entry, dict) and set(entry) == set(fields), entry,
+               f"an object of exactly {list(fields)}")
+        return make(**{key: _named(key, read, entry[key]) for key, read in fields.items()})
+    return reader
+
+
+def _resolution(value) -> Resolution:
+    return _record({"ok": _flag, "unsatisfied": _list_of(_text)}, Resolution)(value)
+
+
+def _run(**values) -> Run:
+    if (values["status"] == "completed") != (values["conclusion"] is not None):
+        raise ValueError(f"a {values['status']} run with conclusion {values['conclusion']!r}: "
+                         "only a completed run has one")
+    return Run(**values)
+
+
+def _keyed(read, key: tuple[str, ...], value: str):
+    """A list of objects into a map by the fields KEY, the rest of each read as VALUE; a key
+    given twice is refused."""
+    def reader(entries) -> dict:
+        out = {}
+        for i, entry in enumerate(_list_of(read)(entries)):
+            k = tuple(entry.pop(name) for name in key)
+            if k in out:
+                raise ValueError(f"[{i}]: {k} twice: give only the newest")
+            out[k] = value(**entry)
+        return out
+    return reader
+
+
+def _candidates(specs) -> dict:
+    out = {}
+    for m in _list_of(manifest_of)(specs):
+        if m.set in out:
+            raise ValueError(f"set {m.set} twice")
+        out[m.set] = m
+    return out
+
+
+def _records_file(name) -> list:
+    return load_records(_fixture_text(_text(name)))
+
+
+GITHUB_STATUS_STATES = ("error", "failure", "pending", "success")
+# A workflow run's status and conclusion, as the REST API's runs filter lists them.
+RUN_STATUSES = ("queued", "in_progress", "completed", "requested", "waiting", "pending")
+RUN_CONCLUSIONS = ("success", "failure", "neutral", "cancelled", "skipped", "timed_out",
+                   "action_required", "stale")
+_STATUS = {"repo": _repo, "commit": _commit, "context": _text,
+           "state": _one_of(GITHUB_STATUS_STATES), "description": _optional(_str),
+           "target_url": _optional(_str), "created_at": _time_text}
+_TAG = {"repo": _repo, "tag": _tag, "commit": _commit, "ok": _flag, "reason": _text}
+_RUN = {"title": _text, "status": _one_of(RUN_STATUSES),
+        "conclusion": _optional(_one_of(RUN_CONCLUSIONS)), "created_at": _time_text,
+        "number": _count, "attempt": _count}
+_VERSIONS = _map(lambda name: _check(_NAME.fullmatch(name) is not None, name, "a package name"),
+                 _optional(_version))
+_MANIFEST = _optional(lambda spec: manifest_of(spec))
+
+READERS = {
+    "now": _time,
+    "live": _MANIFEST,
+    "live_previous": _MANIFEST,
+    "current": _map(_one_of((DB_CANDIDATES, DB_BETA)), _set_number),
+    "candidates": _candidates,
+    "binding_errors": _map(_set_key, _text),
+    "acknowledged": lambda values: set(_list_of(_set_number)(values)),
+    "artifact_ok": _map(_set_key, _flag),
+    "live_resolution": _optional(_resolution),
+    "first_promote": _optional(_set_number),
+    "candidate_resolution": _map(_set_key, _resolution),
+    "records_table": _map(_commit, _records_file),
+    "extra_versions": _VERSIONS,
+    "testing_versions": _VERSIONS,
+    "statuses": _keyed(_record(_STATUS, dict), ("repo", "commit", "context"), Status),
+    "tags": _keyed(_record(_TAG, dict), ("repo", "tag", "commit"), TagCheck),
+    "branches": _list_of(_record({"name": _text, "commit": _commit, "fork_ci_ok": _flag},
+                                 Branch)),
+    "discovery_floor": _optional(_version),
+    "pf_release": _record({"repo": _repo, "commit": _commit, "tag": _optional(_tag)}, Source),
+    "runs": _list_of(_record(_RUN, _run)),
+    "recipes_ref": _commit,
+    "open_reports": lambda values: set(_list_of(_text)(values)),
+}
 
 
 def manifest_of(spec):
     """A MANIFEST: a fixture's set.json, or one changed."""
     if isinstance(spec, str):
-        return load((FIXTURES / spec).read_text(encoding="utf-8"))
+        return load(_fixture_text(spec))
     if not (isinstance(spec, dict) and "from" in spec
             and set(spec) <= {"from", "change", "pkgver"}):
         raise ValueError(f"a manifest is a file name, or from with change and pkgver: {spec!r}")
-    d = json.loads((FIXTURES / spec["from"]).read_text(encoding="utf-8"))
+    _named("from", _text, spec["from"])
+    _named("change", _map(_text, lambda value: value), spec.get("change", {}))
+    _named("pkgver", _map(_text, _text), spec.get("pkgver", {}))
+    d = json.loads(_fixture_text(spec["from"]))
     for path, value in spec.get("change", {}).items():
         *parents, last = path.split(".")
         node = d
@@ -181,25 +329,8 @@ def manifest_of(spec):
     return load(json.dumps(d))
 
 
-def _exactly(entry: object, keys: tuple[str, ...], what: str) -> dict:
-    if not isinstance(entry, dict) or set(entry) != set(keys):
-        raise ValueError(f"{what} has exactly {list(keys)}: {entry!r}")
-    return dict(entry)
-
-
-def _by_set(d: dict) -> dict:
-    """A map keyed by set numbers, written as JSON's string keys."""
-    for key in d:
-        if not DECIMAL.fullmatch(key):
-            raise ValueError(f"{key!r} is not a set number")
-    return {int(key): value for key, value in d.items()}
-
-
-def _resolution(r: object) -> Resolution:
-    return Resolution(**_exactly(r, ("ok", "unsatisfied"), "a resolution"))
-
-
-def _time(text: object) -> datetime:
-    if not isinstance(text, str):
-        raise ValueError(f"{text!r} is not a time like 2026-12-13T12:00:00Z")
-    return datetime.strptime(text, TIME).replace(tzinfo=timezone.utc)
+def _fixture_text(name: str) -> str:
+    try:
+        return (FIXTURES / name).read_text(encoding="utf-8")
+    except OSError as error:
+        raise ValueError(f"cannot read the fixture {name}: {error}") from None

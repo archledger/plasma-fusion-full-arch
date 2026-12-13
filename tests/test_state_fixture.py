@@ -15,8 +15,8 @@ from pathlib import Path
 from arch_repo.decide import Resolution, WatchState
 from arch_repo.livegate import ARCH_LANE
 from arch_repo.manifest import (
-    DB_CANDIDATES, Approval, LinkGaps, Source, link_gaps, load, load_records, same_sources,
-    stale_records,
+    DB_BETA, DB_CANDIDATES, DB_LIVE, Approval, LinkGaps, Source, link_gaps, load, load_records,
+    same_sources, stale_records,
 )
 from arch_repo.promote import WINDOW, required
 from arch_repo.versions import vercmp
@@ -48,6 +48,49 @@ def minimal() -> dict:
                             "tag": "v0.9.1"},
                 runs=[], recipes_ref="9ab68237adc08a2e845ab874a3b7aa580deada5c",
                 open_reports=[])
+
+
+def everything() -> dict:
+    """The JSON of a state with a value in every field."""
+    return minimal() | {
+        "live_previous": "set-103.json",
+        "candidates": ["set-157.json"],
+        "current": {DB_CANDIDATES: 157, DB_BETA: 158},
+        "binding_errors": {"158": "no artifact-158.json"},
+        "acknowledged": [158],
+        "artifact_ok": {"157": False},
+        "live_resolution": {"ok": False, "unsatisfied": ["qt6-base=6.12.1"]},
+        "candidate_resolution": {"157": {"ok": True, "unsatisfied": []}},
+        "first_promote": 157,
+        "records_table": {"9ab68237adc08a2e845ab874a3b7aa580deada5c": "records.tsv"},
+        "extra_versions": {"kdecoration": "6.8.4", "kconfig": "6.33.0-2", "old-lib": None},
+        "testing_versions": {"kdecoration": "1:6.8.5", "old-lib": None},
+        "statuses": [{"repo": "archledger/kwin", "commit": "a" * 40,
+                      "context": "full-profile/fedora", "state": "failure",
+                      "description": None, "target_url": "https://example.org/1",
+                      "created_at": "2026-12-12T12:00:00Z"}],
+        "tags": [{"repo": "archledger/kwin", "tag": "v6.8.5-pf1", "commit": "a" * 40,
+                  "ok": False, "reason": "tag v6.8.5-pf1 not found"}],
+        "branches": [{"name": "candidate/6.8.5-pf1", "commit": "a" * 40,
+                      "fork_ci_ok": True}],
+        "discovery_floor": "6.8.4.pf1",
+        "runs": [{"title": "t", "status": "completed", "conclusion": "failure",
+                  "created_at": "2026-12-13T10:00:00Z", "number": 61, "attempt": 2},
+                 {"title": "u", "status": "queued", "conclusion": None,
+                  "created_at": "2026-12-13T11:00:00Z", "number": 62, "attempt": 1}],
+        "open_reports": ["binding-158"],
+    }
+
+
+def changed(field: str, value) -> tuple[str, dict]:
+    """everything() with FIELD's value replaced."""
+    return field, everything() | {field: value}
+
+
+def entry(field: str, **changes) -> tuple[str, dict]:
+    """everything() with the first entry of the list FIELD changed."""
+    data = everything()
+    return field, data | {field: [data[field][0] | changes, *data[field][1:]]}
 
 
 class BaseStateTest(unittest.TestCase):
@@ -168,38 +211,18 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(changed.candidates, base.candidates)
 
     def test_every_field_is_read_into_its_type(self):
-        data = minimal() | {
-            "candidates": ["set-157.json"],
-            "current": {DB_CANDIDATES: 157},
-            "binding_errors": {"158": "no artifact-158.json"},
-            "acknowledged": [158],
-            "artifact_ok": {"157": False},
-            "live_resolution": {"ok": False, "unsatisfied": ["qt6-base=6.12.1"]},
-            "candidate_resolution": {"157": {"ok": True, "unsatisfied": []}},
-            "first_promote": 157,
-            "records_table": {"9ab68237adc08a2e845ab874a3b7aa580deada5c": "records.tsv"},
-            "extra_versions": {"kdecoration": "6.8.4", "old-lib": None},
-            "statuses": [{"repo": "archledger/kwin", "commit": "a" * 40,
-                          "context": "full-profile/fedora", "state": "failure",
-                          "description": None, "target_url": "https://example.org/1",
-                          "created_at": "2026-12-12T12:00:00Z"}],
-            "tags": [{"repo": "archledger/kwin", "tag": "v6.8.5-pf1", "commit": "a" * 40,
-                      "ok": False, "reason": "tag v6.8.5-pf1 not found"}],
-            "branches": [{"name": "candidate/6.8.5-pf1", "commit": "a" * 40,
-                          "fork_ci_ok": True}],
-            "discovery_floor": "6.8.4.pf1",
-            "runs": [{"title": "t", "status": "completed", "conclusion": "failure",
-                      "created_at": "2026-12-13T10:00:00Z", "number": 61, "attempt": 2}],
-            "open_reports": ["binding-158"],
-        }
-        s = state_of(data)
+        s = state_of(everything())
+        self.assertEqual(s.live_previous.set, 103)
+        self.assertEqual(s.current, {DB_CANDIDATES: 157, DB_BETA: 158})
         self.assertEqual(s.binding_errors, {158: "no artifact-158.json"})
         self.assertEqual(s.acknowledged, {158})
         self.assertEqual(s.artifact_ok, {157: False})
         self.assertEqual(s.live_resolution, Resolution(False, ["qt6-base=6.12.1"]))
         self.assertEqual(s.candidate_resolution, {157: Resolution(True, [])})
         self.assertEqual(s.first_promote, 157)
-        self.assertEqual(s.extra_versions, {"kdecoration": "6.8.4", "old-lib": None})
+        self.assertEqual(s.extra_versions,
+                         {"kdecoration": "6.8.4", "kconfig": "6.33.0-2", "old-lib": None})
+        self.assertEqual(s.testing_versions, {"kdecoration": "1:6.8.5", "old-lib": None})
         key = ("archledger/kwin", "a" * 40, "full-profile/fedora")
         self.assertEqual(list(s.statuses), [key])
         self.assertEqual((s.statuses[key].state, s.statuses[key].target_url),
@@ -208,8 +231,8 @@ class FormatTest(unittest.TestCase):
         self.assertEqual((tag.ok, tag.reason), (False, "tag v6.8.5-pf1 not found"))
         self.assertEqual((s.branches[0].name, s.branches[0].fork_ci_ok),
                          ("candidate/6.8.5-pf1", True))
-        self.assertEqual((s.runs[0].number, s.runs[0].attempt, s.runs[0].conclusion),
-                         (61, 2, "failure"))
+        self.assertEqual([(r.number, r.attempt, r.status, r.conclusion) for r in s.runs],
+                         [(61, 2, "completed", "failure"), (62, 1, "queued", None)])
         self.assertEqual(s.open_reports, {"binding-158"})
 
     def test_mistakes_are_refused(self):
@@ -243,6 +266,117 @@ class FormatTest(unittest.TestCase):
         for what, data in bad.items():
             with self.subTest(what), self.assertRaises(ValueError):
                 state_of(data)
+
+    def test_each_field_refuses_a_value_of_another_type(self):
+        # A wrong type would make a test that expects nothing to happen pass for the wrong
+        # reason: "false" is truthy, "157" is no set number. Each refusal names its field.
+        cases = [
+            changed("now", 1),
+            changed("live", 157),
+            changed("live_previous", ["set-157.json"]),
+            changed("candidates", {"157": "set-157.json"}),
+            changed("candidates", [157]),
+            changed("candidates", [{"from": 157}]),
+            changed("candidates", [{"from": "set-157.json", "change": [["set", 160]]}]),
+            changed("candidates", [{"from": "set-157.json", "pkgver": ["kwin-fusion"]}]),
+            changed("candidates", [{"from": "set-157.json", "pkgver": {"kwin-fusion": 6.8}}]),
+            changed("current", [157]),
+            changed("current", {"plasma-fusion-full-candidate": 157}),
+            changed("current", {DB_LIVE: 157}),
+            changed("current", {DB_CANDIDATES: "157"}),
+            changed("current", {DB_CANDIDATES: True}),
+            changed("current", {DB_CANDIDATES: 157.0}),
+            changed("current", {DB_CANDIDATES: 100}),
+            changed("binding_errors", ["158"]),
+            changed("binding_errors", {"158": 1}),
+            changed("binding_errors", {"158": ""}),
+            changed("binding_errors", {"100": "below the first set number"}),
+            changed("acknowledged", {"158": True}),
+            changed("acknowledged", ["158"]),
+            changed("acknowledged", [True]),
+            changed("artifact_ok", {"157": "false"}),
+            changed("artifact_ok", {"157": 0}),
+            changed("artifact_ok", {"157": None}),
+            changed("live_resolution", "ok"),
+            changed("live_resolution", {"ok": "true", "unsatisfied": []}),
+            changed("live_resolution", {"ok": False, "unsatisfied": "qt6-base=6.12.1"}),
+            changed("live_resolution", {"ok": False, "unsatisfied": [1]}),
+            changed("live_resolution", {"ok": False, "unsatisfied": [""]}),
+            changed("candidate_resolution", {"157": {"ok": 1, "unsatisfied": []}}),
+            changed("first_promote", "157"),
+            changed("first_promote", True),
+            changed("first_promote", 0),
+            changed("records_table", ["records.tsv"]),
+            changed("records_table", {"main": "records.tsv"}),
+            changed("records_table", {"9ab68237adc08a2e845ab874a3b7aa580deada5c": 1}),
+            changed("extra_versions", ["kdecoration"]),
+            changed("extra_versions", {"kdecoration": 6.8}),
+            changed("extra_versions", {"kdecoration": ""}),
+            changed("extra_versions", {"kdecoration": "6.8 .4"}),
+            changed("extra_versions", {"k decoration": "6.8.4"}),
+            changed("testing_versions", {"kdecoration": False}),
+            changed("statuses", {"x": 1}),
+            entry("statuses", repo="kwin"),
+            entry("statuses", commit="a" * 12),
+            entry("statuses", context=""),
+            entry("statuses", context=None),
+            entry("statuses", state="sucess"),
+            entry("statuses", state="neutral"),
+            entry("statuses", description=1),
+            entry("statuses", target_url=False),
+            entry("statuses", created_at="yesterday"),
+            entry("statuses", created_at=1),
+            entry("tags", repo="kwin"),
+            entry("tags", tag="-v6.8.5-pf1"),
+            entry("tags", tag=None),
+            entry("tags", commit="A" * 40),
+            entry("tags", ok="false"),
+            entry("tags", ok=0),
+            entry("tags", reason=None),
+            entry("tags", reason=""),
+            entry("branches", name=""),
+            entry("branches", name=1),
+            entry("branches", commit="abc"),
+            entry("branches", fork_ci_ok="true"),
+            entry("branches", fork_ci_ok=1),
+            changed("discovery_floor", 6.84),
+            changed("discovery_floor", ""),
+            changed("discovery_floor", "6.8 .4"),
+            changed("pf_release", "v0.9.1"),
+            changed("pf_release", {"repo": "plasma-fusion", "commit": "a" * 40, "tag": "v0.9.1"}),
+            changed("pf_release", {"repo": "archledger/plasma-fusion", "commit": "a" * 39,
+                                   "tag": "v0.9.1"}),
+            changed("pf_release", {"repo": "archledger/plasma-fusion", "commit": "a" * 40,
+                                   "tag": ""}),
+            entry("runs", title=1),
+            entry("runs", title=""),
+            entry("runs", status="done"),
+            entry("runs", status="finished", conclusion=None),
+            entry("runs", status=None),
+            entry("runs", conclusion="failed"),
+            entry("runs", conclusion=None),  # completed without a conclusion
+            entry("runs", status="queued"),  # queued with a conclusion
+            entry("runs", created_at="2026-12-13"),
+            entry("runs", number="61"),
+            entry("runs", number=True),
+            entry("runs", number=0),
+            entry("runs", attempt="2"),
+            entry("runs", attempt=0),
+            entry("runs", attempt=1.5),
+            changed("recipes_ref", "main"),
+            changed("recipes_ref", "9ab6823"),
+            changed("recipes_ref", None),
+            changed("open_reports", "binding-158"),
+            changed("open_reports", [1]),
+            changed("open_reports", [""]),
+        ]
+        state_of(everything())
+        for field, data in cases:
+            with self.subTest(field=field, value=data[field]):
+                with self.assertRaises(ValueError) as caught:
+                    state_of(data)
+                self.assertTrue(str(caught.exception).startswith(f"{field}: "),
+                                caught.exception)
 
     def test_files_are_read_strictly(self):
         with tempfile.TemporaryDirectory() as tmp:
