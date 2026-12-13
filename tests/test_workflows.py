@@ -1378,6 +1378,46 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                               ["publish-candidates.sh", "--repo", REPOSITORY]])
             self.assertNotIn("--live-baseline", (tmp / "calls").read_text())
 
+    def test_publish_live_summary_says_what_to_do_next(self):
+        # The signed output lives only in this job, and a rerun signs again. After exit 2 or 5 a
+        # maintainer deletes the draft and dispatches a fresh rebuild; 6 and 13 are never called
+        # refusals, and 6 says how to check and roll back instead of rerunning.
+        live = self.step(self.job("publish-repo"), "publish-live")
+        expected = {
+            0: ["Published set 160 as the latest live release"],
+            2: ["no published release changed", "Remove any draft live-160",
+                "Recovering a rebuild's publication", "dispatch a fresh rebuild", "signs again"],
+            5: ["stays a draft", "Remove it", "Recovering a rebuild's publication",
+                "dispatch a fresh rebuild"],
+            6: ["may be published but is not verified", "releases/latest",
+                "gh release edit live-157 --latest", "Do not rerun this job"],
+            13: ["published and verified", "next live publication prunes"],
+            7: ["exited 7", "releases/latest"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/publish-live.sh").write_text('#!/bin/bash\nexit "$STATUS"\n')
+            (root / "bin/publish-live.sh").chmod(0o755)
+            (root / "baseline").mkdir()
+            (root / "baseline/set.json").write_text('{"set": 157}\n')
+            for status, words in expected.items():
+                with self.subTest(status=status):
+                    summary = root / "summary"
+                    summary.write_text("")
+                    env = {"PATH": os.environ["PATH"], "STATUS": str(status), "SET": "160",
+                           "GITHUB_REPOSITORY": REPOSITORY, "SIGNED_DIR": str(root / "signed"),
+                           "LIVE_BASELINE": str(root / "baseline"),
+                           "GITHUB_STEP_SUMMARY": str(summary)}
+                    result = subprocess.run(["bash", "-c", live["run"]], cwd=root, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    text = summary.read_text()
+                    for word in words:
+                        self.assertIn(word, text)
+                    if status in (6, 13):
+                        self.assertNotIn("refused", text)
+
     def test_report_uses_issues_write_only_after_a_build_workflow_failure(self):
         report = self.job("report")
         self.assertEqual(report["permissions"], {"contents": "read", "issues": "write"})

@@ -7,21 +7,24 @@ whose promotion has recorded its approval. sign-set.sh runs prepare-sign here wi
 variable already out of the environment, and imports the key only if it passes. From local bytes
 alone it checks:
 
-- the live baseline (--baseline DIR), or --first: DIR holds exactly set.json,
-  plasma-fusion-full.db and plasma-fusion-full.db.sig. The signature is one good binary signature
-  by the key FINGERPRINT pins (live.Verifier, which also refuses a FINGERPRINT naming the owner's
-  release key). The database lists exactly set.json's package files, digests, names and versions,
-  and its packages pin each Qt module exactly at set.json's built_against version, any versioned
-  Qt dependency being that pin (qt_pins; Baseline);
+- the live baseline (--baseline DIR), or --first: DIR holds exactly baseline_files(set.json):
+  set.json, plasma-fusion-full.db and plasma-fusion-full.db.sig, and the anchor packages
+  kwin-fusion, plasma-fusion and plasma-fusion-full as set.json names them. The signature is one
+  good binary signature by the key FINGERPRINT pins (live.Verifier, which also refuses a
+  FINGERPRINT naming the owner's release key). The database lists exactly set.json's package
+  files, digests, names and versions. set.json itself is not signed, so its sources, tags and set
+  number must agree with the anchor packages the database signs (anchored_sources, R41). The
+  packages pin each Qt module exactly at set.json's built_against version, any versioned Qt
+  dependency being that pin (qt_pins; Baseline);
 - a rebuild (check_rebuild): this run's request binds the set (BUILD_INPUTS, SET,
   GITHUB_REPOSITORY and GITHUB_RUN_ID through publish.check_request). live_set names the
   baseline's set, and the set number is higher. Live's three sources and two tags are equal, and
   so are the fork's and Plasma Fusion's pkgver and the Plasma series. expect names exactly live's
   Qt modules, the rebuilt packages pin exactly expect, and at least one pin moved;
-- a promotion (check_promotion): a repository-key candidate with both tags and a recorded approval
-  that fits the set. Each status is on one of its commits, each Arch lane status describes this
-  set, one is on the fork commit, and none is listed twice. Its set is newer than the baseline's,
-  or --first says there is no live set.
+- a promotion (check_promotion): a repository-key candidate, not built against kde-unstable, with
+  both tags and a recorded approval that fits the set. Each status is on one of its commits, each
+  Arch lane status describes this set, one is on the fork commit, and none is listed twice. Its
+  set is newer than the baseline's, or --first says there is no live set.
 
 The rest is the caller's, under arch-repo-publish and immediately before signing, because it needs
 GitHub, the network or root. The caller confirms that the baseline is the current live release or,
@@ -43,17 +46,23 @@ from tempfile import TemporaryDirectory
 
 from .live import Verifier
 from .manifest import DB_LIVE, SEVEN, SOURCES, Manifest, load, no_repeated_keys, parse_expect
-from .publish import DECIMAL, REPO, check_packages, check_request, files, regular
+from .publish import (
+    DECIMAL, REPO, check_packages, check_request, check_xdata, digest, files, package_source,
+    pkginfo, regular, rule,
+)
 from .versions import parse_dep
 
+# The files of a live baseline before its anchor packages (baseline_files).
 BASELINE_FILES = ("set.json", f"{DB_LIVE}.db", f"{DB_LIVE}.db.sig")
+# One package per source: its signed .PKGINFO records that source (R41).
+ANCHORS = ("kwin-fusion", "plasma-fusion", "plasma-fusion-full")
 ARCH_LANE, FEDORA_LANE = "full-profile/arch", "full-profile/fedora"
 
 
 @dataclass(frozen=True)
 class Baseline:
-    """The live set, verified: its manifest, the bytes of BASELINE_FILES and its exact Qt pins
-    (module to version) from the signed database."""
+    """The live set, verified: its manifest, the bytes of baseline_files(manifest) and its exact
+    Qt pins (module to version) from the signed database."""
 
     manifest: Manifest
     files: dict[str, bytes]
@@ -115,15 +124,67 @@ def package_qt_pins(manifest: Manifest, info: dict[str, dict[str, list[str]]]) -
     return qt_pins(manifest, {name: fields["depend"] for name, fields in info.items()})
 
 
+def baseline_files(manifest: Manifest) -> tuple[str, ...]:
+    """A live baseline's files: BASELINE_FILES, then the ANCHORS packages' files."""
+    by_name = {p.name: p.file for p in manifest.packages}
+    return (*BASELINE_FILES, *(by_name[name] for name in ANCHORS))
+
+
+def anchored_sources(manifest: Manifest, paths: dict[str, Path], digests: dict[str, str]) -> None:
+    """Bind a set.json's sources, tags and set number to signed package metadata (R41).
+
+    PATHS gives the file of each ANCHORS package. DIGESTS maps package files to SHA-256 digests
+    the caller verified against the pinned key: for the live set its signed database's
+    %SHA256SUM%; for a candidate, the digests its signed artifact record binds. Each anchor
+    package's bytes must have that digest and set.json's. Its .PKGINFO (publish.pkginfo: name,
+    pkgver and arch as set.json says, known fields only) must carry exactly one xdata
+    source=<repo>@<commit> for its source as check-set.sh defines it (the fork for kwin-fusion,
+    Plasma Fusion for plasma-fusion, the recipes for plasma-fusion-full), one recipes=<recipes
+    commit> and one set=<N>. kwin-fusion's pkgver must be what the fork tag gives
+    (pf_pkgver_of_tag) and plasma-fusion's the Plasma Fusion tag v<pkgver>, at pkgrel N. So no
+    source, tag or set number of set.json goes unchecked against signed bytes.
+    """
+    packages = {p.name: p for p in manifest.packages}
+    sources = manifest.sources
+    for name in ANCHORS:
+        package = packages[name]
+        sha = digest(paths[name])
+        if sha != package.sha256 or sha != digests.get(package.file):
+            raise ValueError(f"{package.file} is not the signed package: its SHA-256 differs "
+                             "from the signed metadata")
+        check_xdata(package.file, pkginfo(paths[name], package), package_source(sources, name),
+                    sources.recipes.commit, manifest.set)
+    for name, tag in (("kwin-fusion", sources.kwin.tag),
+                      ("plasma-fusion", sources.plasma_fusion.tag)):
+        if tag is None:
+            raise ValueError(f"set {manifest.set} names no tag for {name}")
+        if name == "kwin-fusion":
+            try:
+                version = rule("pf_pkgver_of_tag", tag)
+            except subprocess.CalledProcessError:
+                raise ValueError(f"{tag!r} is not a fork release tag") from None
+        elif tag.startswith("v"):
+            version = tag[1:]
+        else:
+            raise ValueError(f"{tag!r} is not a Plasma Fusion tag v<pkgver>")
+        want = f"{version}-{manifest.set}"
+        if packages[name].version != want:
+            raise ValueError(f"tag {tag} gives {name} {want}, but the signed package is "
+                             f"{packages[name].version}")
+
+
 def verify_baseline(directory: Path, verifier: Verifier) -> Baseline:
     """The live set in DIRECTORY, verified against the pinned key (see the module's docstring)."""
     entries = files(directory)
-    if entries.keys() != set(BASELINE_FILES):
-        missing = sorted(set(BASELINE_FILES) - entries.keys())
-        raise ValueError(f"the live baseline: missing {missing}, unexpected "
-                         f"{sorted(entries.keys() - set(BASELINE_FILES))}")
-    data = {name: entries[name].read_bytes() for name in BASELINE_FILES}
+    if "set.json" not in entries:
+        raise ValueError("the live baseline: missing ['set.json']")
+    data = {"set.json": entries["set.json"].read_bytes()}
     manifest = load(data["set.json"].decode())
+    names = baseline_files(manifest)
+    if entries.keys() != set(names):
+        raise ValueError(f"the live baseline: missing {sorted(set(names) - entries.keys())}, "
+                         f"unexpected {sorted(entries.keys() - set(names))}")
+    data.update((name, entries[name].read_bytes()) for name in names[1:])
     if manifest.signing != "repo":
         raise ValueError(f"the live set {manifest.set} is not a repository-key set")
     if manifest.kind == "candidate" and not manifest.approval:
@@ -138,11 +199,14 @@ def verify_baseline(directory: Path, verifier: Verifier) -> Baseline:
         database = Path(tmp) / f"{DB_LIVE}.db"
         verifier.check(Path(tmp) / f"{DB_LIVE}.db.sig", database)
         listed = database_entries(database)
-    packages = {p.file: p for p in manifest.packages}
-    if listed.keys() != packages.keys() or any(
-            (listed[f].get("%SHA256SUM%"), listed[f].get("%NAME%"), listed[f].get("%VERSION%"))
-            != ([p.sha256], [p.name], [p.version]) for f, p in packages.items()):
-        raise ValueError(f"{DB_LIVE}.db does not list exactly the packages of the live set.json")
+        packages = {p.file: p for p in manifest.packages}
+        if listed.keys() != packages.keys() or any(
+                (listed[f].get("%SHA256SUM%"), listed[f].get("%NAME%"), listed[f].get("%VERSION%"))
+                != ([p.sha256], [p.name], [p.version]) for f, p in packages.items()):
+            raise ValueError(f"{DB_LIVE}.db does not list exactly the packages of the live "
+                             "set.json")
+        anchored_sources(manifest, {p.name: Path(tmp) / p.file for p in manifest.packages},
+                         {f: listed[f]["%SHA256SUM%"][0] for f in listed})
     qt = qt_pins(manifest, {p.name: listed[f].get("%DEPENDS%", []) for f, p in packages.items()})
     return Baseline(manifest, data, qt)
 
@@ -201,6 +265,9 @@ def check_promotion(live: Baseline | None, candidate: Manifest) -> None:
     and verifies the complete approval (Task 11 rule 1); this is a necessary condition only."""
     if candidate.kind != "candidate":
         raise ValueError(f"set {candidate.set} is a {candidate.kind}, not a candidate")
+    if candidate.target == "kde-unstable":
+        raise ValueError(f"set {candidate.set} is built against kde-unstable, a Plasma beta: only "
+                         "a set built against extra or testing reaches live")
     for name in ("kwin", "plasma_fusion"):
         if getattr(candidate.sources, name).tag is None:
             raise ValueError(f"sources.{name}.tag is missing: only code under the owner's signed "

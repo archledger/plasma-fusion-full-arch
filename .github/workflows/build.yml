@@ -676,12 +676,22 @@ jobs:
           bin/publish-live.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys \
             --previous "$previous" "$SIGNED_DIR" || status=$?
           # Exit 6 and 13 are not refusals: live may have changed (bin/publish-live.sh --help).
+          # The signed output lives only in this job, and a rerun signs again with new
+          # signature bytes, which a draft or a published live-R would not match.
+          # README.md, "Recovering a rebuild's publication", gives the commands.
+          fresh="then dispatch a fresh rebuild: rerunning this job signs again"
           case $status in
             0) echo "Published set $SET as the latest live release." ;;
-            2) echo "Live publication of set $SET refused; no published release changed." ;;
-            5) echo "The draft live-$SET differs from the signed set; it stays a draft." ;;
-            6) echo "live-$SET may be published but is not verified: check releases/latest." ;;
-            13) echo "live-$SET is published and verified; pruning old releases failed." ;;
+            2) echo "Live publication of set $SET was refused; no published release changed." \
+              "Remove any draft live-$SET (README: Recovering a rebuild's publication), $fresh." ;;
+            5) echo "The draft live-$SET differs from the signed set and stays a draft." \
+              "Remove it (README: Recovering a rebuild's publication), $fresh." ;;
+            6) echo "live-$SET may be published but is not verified. Check releases/latest" \
+              "and its set.json. If live-$SET is wrong, the owner restores live-$previous with" \
+              "gh release edit live-$previous --latest. Do not rerun this job: it signs again," \
+              "and publish-live.sh stops at a published live-$SET with other signatures." ;;
+            13) echo "live-$SET is published and verified; pruning old live releases failed." \
+              "Nothing needs undoing: the next live publication prunes again." ;;
             *) echo "publish-live.sh exited $status: check live-$SET and releases/latest." ;;
           esac >>"$GITHUB_STEP_SUMMARY"
           exit "$status"

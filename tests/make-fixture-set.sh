@@ -89,6 +89,12 @@ with tempfile.TemporaryDirectory() as work:
         if name == "plasma-fusion-full":
             if mutation == "wrong-recipes":
                 fields[-2] = ("xdata", f"recipes={'b' * 40}")
+            if mutation == "wrong-set-xdata":  # a package of set N that says another set
+                fields[-1] = ("xdata", f"set={set_number - 1}")
+            if mutation == "no-set-xdata":
+                del fields[-1]
+            if mutation == "two-recipes-xdata":
+                fields.append(("xdata", f"recipes={'b' * 40}"))
             fields += [("depend", value) for value in exact
                        if mutation != "missing-exact" or not value.startswith("kwin-fusion=")]
             for member in pins["plasma_held_depends"]:

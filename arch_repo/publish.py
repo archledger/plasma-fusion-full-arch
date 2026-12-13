@@ -179,6 +179,25 @@ def check_packages(directory: Path, manifest: Manifest, entries: dict[str, Path]
     return info
 
 
+def package_source(sources: Sources, name: str) -> Source:
+    """The source a set's package NAME is built from: the fork for kwin-fusion, the recipes for
+    plasma-fusion-full, Plasma Fusion for the seven."""
+    return (sources.kwin if name == "kwin-fusion"
+            else sources.recipes if name == "plasma-fusion-full" else sources.plasma_fusion)
+
+
+def check_xdata(file: str, fields: dict[str, list[str]], source: Source, recipes: str,
+                number: object) -> None:
+    """The package FILE's .PKGINFO FIELDS record its SOURCE, the RECIPES commit and the set
+    NUMBER, each in exactly one xdata line: source=<repo>@<commit>, recipes=<commit>, set=<N>."""
+    for key, expected in (("source", f"{source.repo}@{source.commit}"), ("recipes", recipes),
+                          ("set", str(number))):
+        prefix = f"{key}="
+        values = [v for v in fields["xdata"] if v.startswith(prefix)]
+        if values != [prefix + expected]:
+            raise ValueError(f"{file}: .PKGINFO xdata must record {prefix}{expected}")
+
+
 def rule(function: str, *args: str) -> str:
     return run_output(["bash", "-c", 'source "$1"; shift; "$@"', "rules",
                        str(ROOT / "lib/rules.sh"), function, *args]).decode().strip()
@@ -244,16 +263,8 @@ def check(args) -> int:
         want_version = f"{kwin if p.name == 'kwin-fusion' else pf}-{manifest.set}"
         if p.version != want_version:
             raise ValueError(f"{p.file}: pkgver differs from expected {want_version}")
-        source = (expected_sources.kwin if p.name == "kwin-fusion"
-                  else expected_sources.recipes if p.name == "plasma-fusion-full"
-                  else expected_sources.plasma_fusion)
-        for key, expected in (("source", f"{source.repo}@{source.commit}"),
-                              ("recipes", expected_sources.recipes.commit),
-                              ("set", args.set)):
-            prefix = f"{key}="
-            values = [v for v in info[p.name]["xdata"] if v.startswith(prefix)]
-            if values != [prefix + expected]:
-                raise ValueError(f"{p.file}: .PKGINFO xdata must record {prefix}{expected}")
+        check_xdata(p.file, info[p.name], package_source(expected_sources, p.name),
+                    expected_sources.recipes.commit, args.set)
 
     pins = manifest.pins
     low, high = pins["bounds"]

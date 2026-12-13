@@ -5,15 +5,19 @@
 bin/check-rebuild.sh runs check() in publish-repo, which holds arch-repo-publish from this check
 through publish-live.sh. It runs in the step right before the signing step, with gh's token, as
 root (the probes run pacman -Sy), and without the signing key: it refuses to start if
-ARCH_REPO_SIGNING_KEY is set, and no program it starts but gh gets any credential.
+ARCH_REPO_SIGNING_KEY is set, and no program it starts, but gh, inherits a credential in its
+environment. (Root processes could still read one another's from /proc: the trust is the same
+as for the tools the job installs as root, ruling R38.)
 Neither the dispatcher nor verify-set decides eligibility: everything is read again here.
 
 1. The verified artifact: a rebuild set this run's request (--inputs, --set, --run-url) binds,
    whose packages pin Qt exactly.
 2. The current live release: the newest published live-<P>, GitHub's latest, read from the
-   releases. Live set P must be the request's live_set. Its set.json and signed database must
-   pass livegate.verify_baseline with the pinned key. No live release, or an unreadable or
-   inconsistent one, refuses.
+   releases. Live set P must be the request's live_set. Its set.json, signed database and anchor
+   packages (kwin-fusion, plasma-fusion, plasma-fusion-full), each by asset ID, must pass
+   livegate.verify_baseline with the pinned key, which binds set.json's sources, tags and set
+   number to the signed packages (R41). No live release, or an unreadable or inconsistent one,
+   refuses.
 3. livegate.check_rebuild: the same sources and tags, pkgver and Plasma series as live, a higher
    set number, expect for exactly live's Qt modules, and the rebuilt pins equal to expect.
 4. Both owner tags, live's, on live's commits, with bin/verify-tag.py.
@@ -23,8 +27,9 @@ Neither the dispatcher nor verify-set decides eligibility: everything is read ag
    unsatisfied pin moved upstream, and expect is exactly [extra]'s Qt. The complete rebuilt set
    resolves there. A probe error refuses.
 6. Last, right before the signing step: live is read again and must be the same release with the
-   same bytes. Then the baseline (set.json, plasma-fusion-full.db and .db.sig) is written to
-   BASELINE for sign-set.sh --live-baseline, which verifies it again before it reads the key.
+   same bytes. Then the baseline (livegate.baseline_files: set.json, plasma-fusion-full.db and
+   .db.sig, and the anchor packages) is written to BASELINE for sign-set.sh --live-baseline, which
+   verifies it again before it reads the key.
 
 A stale record that the rebuild refreshes on the way is allowed (pre-flight R15) but never a
 reason: only the Qt failure is. Any failure exits 2 and writes no baseline.
@@ -46,7 +51,7 @@ from .github import decode, gh
 from .live import CREDENTIAL, Verifier, asset_list, download, published_live, release_list
 from .live import scrub_environment
 from .livegate import (
-    BASELINE_FILES, Baseline, check_rebuild, package_qt_pins, verify_baseline,
+    Baseline, baseline_files, check_rebuild, package_qt_pins, verify_baseline,
 )
 from .manifest import DB_LIVE, Manifest, expect_text, load, no_repeated_keys
 from .publish import REPO, ROOT, check_packages, check_request, files, text
@@ -81,19 +86,26 @@ def current_live(repo: str) -> tuple[int, dict] | None:
 
 def download_baseline(repo: str, number: int, release: dict, verifier: Verifier,
                       directory: Path) -> Baseline:
-    """Live set NUMBER's set.json and signed database, by asset ID, verified (livegate)."""
+    """Live set NUMBER's baseline files (livegate.baseline_files), each by asset ID, verified
+    (livegate.verify_baseline)."""
     releases = f"repos/{repo}/releases"
     inventory = asset_list(releases, release["id"])
     names = Counter(asset.get("name") for asset in inventory)
     by_name = {asset.get("name"): asset for asset in inventory}
     directory.mkdir()
-    for name in BASELINE_FILES:
+
+    def fetch(name: str) -> bytes:
         if names[name] != 1:
             raise ValueError(f"live-{number}: {name} is missing or listed twice")
         data = download(releases, by_name[name])
         if by_name[name].get("digest") not in (None, f"sha256:{hashlib.sha256(data).hexdigest()}"):
             raise ValueError(f"live-{number}: {name} differs from its listed digest")
         (directory / name).write_bytes(data)
+        return data
+
+    # set.json names the anchor packages; verify_baseline then checks it against them.
+    for name in baseline_files(load(fetch("set.json").decode()))[1:]:
+        fetch(name)
     baseline = verify_baseline(directory, verifier)
     if baseline.manifest.set != number:
         raise ValueError(f"live-{number}'s set.json describes set {baseline.manifest.set}")
@@ -247,8 +259,8 @@ def check(args) -> int:
                              scratch / "again").files != live.files:
             raise ValueError(f"live changed while it was checked: live-{number}'s files differ")
         staging = Path(tempfile.mkdtemp(prefix=".live-baseline-", dir=args.baseline.parent))
-        for name in BASELINE_FILES:
-            (staging / name).write_bytes(live.files[name])
+        for name, data in live.files.items():
+            (staging / name).write_bytes(data)
         staging.rename(args.baseline)
     print(f"Live set {number} fails in [extra] only on its exact Qt pins: {', '.join(moved)}.")
     print(f"Set {manifest.set} rebuilds live's own signed sources against [extra]'s Qt "

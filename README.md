@@ -305,8 +305,8 @@ pruning. A throwaway set cannot be promoted by adding a record later.
 
 Only the repository key signs the live database, `plasma-fusion-full`, and only for two kinds of
 set: a Qt rebuild of the live set's own signed sources, and a candidate whose promotion has
-recorded its approval. A trial key, a throwaway set and a candidate without an approval are
-refused before any key is read.
+recorded its approval. A trial key, a throwaway set, a set built against `kde-unstable` and a
+candidate without an approval are refused before any key is read.
 
 ```sh
 bin/sign-set.sh --db plasma-fusion-full --key-env VAR --keys-dir DIR \
@@ -314,15 +314,26 @@ bin/sign-set.sh --db plasma-fusion-full --key-env VAR --keys-dir DIR \
 ```
 
 OUTDIR then holds exactly what `publish-live.sh` publishes, and no artifact record. LIVE holds
-the current live set's `set.json`, `plasma-fusion-full.db` and `.db.sig`. `--first` says that no
-live set exists; only a promotion may use it.
+the current live set's `set.json`, `plasma-fusion-full.db` and `.db.sig`, and its anchor
+packages: `kwin-fusion`, `plasma-fusion` and `plasma-fusion-full` as its `set.json` names them
+(`livegate.baseline_files`). `--first` says that no live set exists; only a promotion may use
+it.
 
 **What sign-set.sh verifies itself** (`arch_repo/livegate.py`), from local bytes, before it
 imports the key. The key's variable is already out of the environment of every program it starts.
 
-- LIVE holds exactly those three files. The database signature is one good signature by the key
+- LIVE holds exactly those files. The database signature is one good signature by the key
   `FINGERPRINT` pins, and `plasma-fusion-full-arch.asc` must be that key. The database lists
-  exactly the manifest's files, digests, names and versions. Each versioned dependency on a Qt
+  exactly the manifest's files, digests, names and versions.
+- `set.json` is not signed, so its sources, tags and set number must agree with the packages the
+  database signs (`livegate.anchored_sources`). Each anchor package must have the digest the
+  database lists, and its `.PKGINFO` must carry exactly one `xdata` line each of
+  `source=<repo>@<commit>` (the fork for `kwin-fusion`, Plasma Fusion for `plasma-fusion`, the
+  recipes for `plasma-fusion-full`, as `check-set.sh` defines them), `recipes=<commit>` and
+  `set=<N>`. `kwin-fusion`'s version must be the one the fork tag gives, and `plasma-fusion`'s
+  the one in the Plasma Fusion tag `v<pkgver>`. A promotion can apply the same function to the
+  candidate, with the digests its signed artifact record binds.
+- Each versioned dependency on a Qt
   module is the exact pin at the manifest's `built_against` version, and each module is pinned
   that way by at least one package. A plain dependency on a Qt module is accepted: no Qt move can
   break it.
@@ -331,7 +342,8 @@ imports the key. The key's variable is already out of the environment of every p
   sources, both tags, the fork's and Plasma Fusion's `pkgver` and the Plasma series equal live's.
   `expect` names exactly live's Qt modules, the rebuilt packages pin exactly `expect`, and at
   least one pin moved.
-- A promotion: a repository-key candidate with both tags and a recorded approval. Each status is
+- A promotion: a repository-key candidate, not built against `kde-unstable` (a Plasma beta),
+  with both tags and a recorded approval. Each status is
   `full-profile/arch` or `full-profile/fedora` on one of the set's commits, and none is listed
   twice. Each Arch status describes `set=<N>`, and one is on the fork commit. N is higher than
   LIVE's set. This is a necessary condition, not the approval check.
@@ -349,11 +361,11 @@ other publication changes live in between. A rebuild has passed `verify-set` (pr
 `check-set.sh` and both owner tags), and the job downloads the same artifact ID. Then:
 
 1. `bin/check-rebuild.sh`, the step right before signing, has the token and not the key. It
-   refuses to start beside `ARCH_REPO_SIGNING_KEY`, and no program it starts but gh gets a
-   credential. It runs as root for the probes and checks:
+   refuses to start beside `ARCH_REPO_SIGNING_KEY`, and no program it starts, but gh, inherits a
+   credential in its environment. It runs as root for the probes and checks:
    - The newest published `live-<P>` is GitHub's latest release, and P is `live_set`.
-   - Its `set.json` and signed database pass the checks above. No live release, or an unreadable
-     or inconsistent one, refuses.
+   - Its `set.json`, signed database and anchor packages, each read by asset ID, pass the checks
+     above. No live release, or an unreadable or inconsistent one, refuses.
    - The rebuild's relation to live, as above.
    - Both owner tags on live's commits (`bin/verify-tag.py`).
    - Live resolved against `[extra]` (`bin/resolve.sh`) fails, and only on its own exact Qt pins:
@@ -366,9 +378,10 @@ other publication changes live in between. A rebuild has passed `verify-set` (pr
 
    A probe error refuses. A record that the rebuild refreshes on the way is allowed, but it is
    never the reason for a rebuild. The probes and the owner-tag fetch run as root in this signing
-   job, without the key in their environment. The job already installs its tools as root from
-   the same Arch mirrors, so they add no new trust, and a separate job would release
-   `arch-repo-publish` between the check and the signing.
+   job, without the key in their environment. A root process could still read another's
+   environment from `/proc`. The job already installs its tools as root from the same Arch
+   mirrors, so they add no new trust, and a separate job would release `arch-repo-publish`
+   between the check and the signing.
 2. `sign-set.sh --live-baseline` verifies LIVE again and signs.
 3. `publish-live.sh --previous P` publishes `live-<R>`, P being the set in LIVE, so a live set
    changed by hand since the check is refused before any release changes. The step summary says
@@ -377,6 +390,25 @@ other publication changes live in between. A rebuild has passed `verify-set` (pr
 
 Neither the dispatch nor `verify-set`'s success decides whether a rebuild reaches live. A live
 set that changed after `verify-set` ran is refused here, before the key is read.
+
+### Recovering a rebuild's publication
+
+The signed output exists only inside the `publish-repo` job. A rerun of that job downloads the
+set again and signs it again, and the new signatures differ from those already uploaded. So a
+rerun can resume nothing; the step summary of `publish-live` says what to do instead.
+
+- Exit 2 changed no published release, but may have left the draft `live-<R>`. Exit 5 leaves the
+  draft unpublished because its assets differ. In both cases a maintainer deletes the draft
+  (`gh release delete live-<R>`; a draft has no tag yet) and dispatches a fresh rebuild, which
+  gets a new set number. Its `live_set` is still the current live set.
+- Exit 6: `live-<R>` may be published, but GitHub's latest release or its download was not
+  confirmed. Check `gh api repos/OWNER/NAME/releases/latest` and
+  `releases/latest/download/set.json`. If `live-<R>` is published, latest and serves its own
+  `set.json`, live is fine as it is. If it is wrong, the owner restores the previous set with
+  `gh release edit live-<P> --latest`, as in "Recovering a live publication". Do not rerun the
+  job: `publish-live.sh` stops at a published `live-<R>` whose signatures differ.
+- Exit 13: `live-<R>` is published and verified, and only pruning failed. Nothing needs undoing;
+  the next live publication prunes again, or a maintainer deletes the old releases by hand.
 
 ## Asking Arch
 
