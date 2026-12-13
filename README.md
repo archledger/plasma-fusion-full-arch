@@ -497,7 +497,8 @@ decision authorizes nothing: everything is read again (`arch_repo/promote.py`).
 
    Each `(repo, commit, context)` counts once. The newest status of each must be `success`, less
    than 90 days old and not in the future, its age taken right before the statuses are read.
-   Task 11 rule 1 must derive the same list, the fork commit's Arch status included.
+   The watch's rule 1 (`arch_repo/decide.py`) derives and checks the same list with the same
+   functions, `promote.required` and `promote.verified`, the fork commit's Arch status included.
 
    AFILE, the watch's proposal, is a JSON list of `set.json` approval entries (`repo`, `commit`,
    `context`, `state`, `description`, `target_url`, `created_at`). It must hold exactly those

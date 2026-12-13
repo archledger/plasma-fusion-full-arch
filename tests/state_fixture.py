@@ -35,6 +35,7 @@ A MANIFEST is a set.json under tests/fixtures ("set-157.json"), or one changed:
 "pkgver": {"kwin-fusion": "6.8.5.pf1"}}. Each change sets the value at a dotted path whose
 parents exist. Then every package is restamped at the set number (version and file name), with
 its pkgver from "pkgver" or kept. manifest.load reads the result, so it is a valid set.json.
+changed_manifest(M, change, pkgver) does the same to a loaded manifest M.
 A RESOLUTION is {"ok": true, "unsatisfied": []} or {"ok": false, "unsatisfied": ["DEP", ...]}.
 
 Every value has its type, never another that reads alike:
@@ -61,7 +62,7 @@ from pathlib import Path
 
 from arch_repo.decide import Branch, Resolution, Run, Status, WatchState
 from arch_repo.manifest import (
-    DB_BETA, DB_CANDIDATES, Source, load, load_records, no_repeated_keys,
+    DB_BETA, DB_CANDIDATES, Manifest, Source, dump, load, load_records, no_repeated_keys,
 )
 from arch_repo.publish import DECIMAL, REPO, SHA
 from arch_repo.tags import TagCheck, is_tag_name
@@ -306,10 +307,21 @@ def manifest_of(spec):
             and set(spec) <= {"from", "change", "pkgver"}):
         raise ValueError(f"a manifest is a file name, or from with change and pkgver: {spec!r}")
     _named("from", _text, spec["from"])
-    _named("change", _map(_text, lambda value: value), spec.get("change", {}))
-    _named("pkgver", _map(_text, _text), spec.get("pkgver", {}))
-    d = json.loads(_fixture_text(spec["from"]))
-    for path, value in spec.get("change", {}).items():
+    return _changed(json.loads(_fixture_text(spec["from"])), spec.get("change", {}),
+                    spec.get("pkgver", {}))
+
+
+def changed_manifest(m: Manifest, change: dict | None = None,
+                     pkgver: dict | None = None) -> Manifest:
+    """M changed and restamped as a MANIFEST's change and pkgver say: the decide tests'
+    variants."""
+    return _changed(json.loads(dump(m)), change or {}, pkgver or {})
+
+
+def _changed(d: dict, change, pkgver) -> Manifest:
+    _named("change", _map(_text, lambda value: value), change)
+    _named("pkgver", _map(_text, _text), pkgver)
+    for path, value in change.items():
         *parents, last = path.split(".")
         node = d
         for key in parents:
@@ -319,7 +331,7 @@ def manifest_of(spec):
         if not isinstance(node, dict):
             raise ValueError(f"change {path}: not a field of an object")
         node[last] = value
-    pkgver = dict(spec.get("pkgver", {}))
+    pkgver = dict(pkgver)
     for p in d["packages"]:
         version = pkgver.pop(p["name"], p["version"].rsplit("-", 1)[0])
         p["version"] = f"{version}-{d['set']}"

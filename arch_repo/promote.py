@@ -57,6 +57,8 @@ earlier decision and probe results authorize nothing; everything is read again h
      0 <= age < 90 days.
    - --approval must hold exactly these entries, field for field. Only they are written to the
      published set.json's approval; the artifact stays untouched.
+   - The watch's proposal (Task 11 rule 1, arch_repo/decide.py) comes from required() and
+     verified() as well.
 7. Last, live is read again: the same release and bytes, or still none. The staged set (STAGE/set:
    the artifact's packages and the new set.json) and either the verified baseline (STAGE/live) or
    STAGE/first are written for sign-set.sh, and STAGE/publish-args, the matching publish-live.sh
@@ -563,6 +565,35 @@ def created(value: object) -> datetime:
     return datetime.strptime(value, TIME).replace(tzinfo=timezone.utc)
 
 
+class Aged(ValueError):
+    """A required status that would approve, but is 90 days old or older."""
+
+
+def verified(key: tuple[str, str, str], description: str | None, newest: dict,
+             now: datetime) -> Approval:
+    """NEWEST, the newest status of the required KEY (repo, commit, context), as approval
+    evidence: success, describing DESCRIPTION when that is not None, and 0 <= age < 90 days at
+    NOW. ValueError otherwise; Aged when its age alone fails. statuses() reads it from GitHub;
+    Task 11's decide (rule 1) from the watch's state, so the two cannot differ."""
+    repo, commit, context = key
+    where = f"{context} on {repo}@{commit}"
+    when = created(newest.get("created_at"))
+    state, text, url = (newest.get(k) for k in ("state", "description", "target_url"))
+    if state != "success":
+        raise ValueError(f"the newest {where} is {state!r}, not success")
+    if not (text is None or isinstance(text, str)) or not (
+            url is None or isinstance(url, str)):
+        raise ValueError(f"the newest {where} is malformed")
+    if description is not None and text != description:
+        raise ValueError(f"the newest {where} describes {text!r}, not {description}")
+    age = now - when
+    if age < timedelta(0):
+        raise ValueError(f"the newest {where} is in the future")
+    if age >= WINDOW:
+        raise Aged(f"the newest {where} is 90 days old or older: rerun that lane")
+    return Approval(repo, commit, context, "success", text, url, newest["created_at"])
+
+
 def statuses(needed: dict[tuple, str | None], now: datetime) -> list[Approval]:
     """The newest status of each required (repo, commit, context), verified."""
     listings: dict[tuple[str, str], list] = {}
@@ -583,21 +614,7 @@ def statuses(needed: dict[tuple, str | None], now: datetime) -> list[Approval]:
         when = created(newest.get("created_at"))
         if any(created(s.get("created_at")) > when for s in found[1:]):
             raise ValueError(f"the {where} statuses are not listed newest first")
-        state, text, url = (newest.get(k) for k in ("state", "description", "target_url"))
-        if state != "success":
-            raise ValueError(f"the newest {where} is {state!r}, not success")
-        if not (text is None or isinstance(text, str)) or not (
-                url is None or isinstance(url, str)):
-            raise ValueError(f"the newest {where} is malformed")
-        if description is not None and text != description:
-            raise ValueError(f"the newest {where} describes {text!r}, not {description}")
-        age = now - when
-        if age < timedelta(0):
-            raise ValueError(f"the newest {where} is in the future")
-        if age >= WINDOW:
-            raise ValueError(f"the newest {where} is 90 days old or older: rerun that lane")
-        out.append(Approval(repo, commit, context, "success", text, url,
-                            newest["created_at"]))
+        out.append(verified((repo, commit, context), description, newest, now))
     return out
 
 

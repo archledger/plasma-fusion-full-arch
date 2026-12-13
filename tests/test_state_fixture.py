@@ -8,19 +8,19 @@ Run from the top directory: python -m unittest discover -s tests -v (vercmp come
 import json
 import tempfile
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from arch_repo.decide import Resolution, WatchState
-from arch_repo.livegate import ARCH_LANE
+from arch_repo.livegate import ARCH_LANE, FEDORA_LANE
 from arch_repo.manifest import (
     DB_BETA, DB_CANDIDATES, DB_LIVE, Approval, LinkGaps, Source, link_gaps, load, load_records,
     same_sources, stale_records,
 )
 from arch_repo.promote import WINDOW, required
 from arch_repo.versions import vercmp
-from state_fixture import FIXTURES, load_state, state_of
+from state_fixture import FIXTURES, changed_manifest, load_state, state_of
 
 NOW = datetime(2026, 12, 13, 12, tzinfo=timezone.utc)
 SET_157 = load((FIXTURES / "set-157.json").read_text())
@@ -163,10 +163,16 @@ class BaseStateTest(unittest.TestCase):
         self.assertEqual(s.artifact_ok, {160: True})
         self.assertEqual(s.candidate_resolution, {160: Resolution(True, [])})
         self.assertNotIn("set=160", {v.description for v in s.statuses.values()})
-        # Live resolves, and no exact record is stale in testing or [extra].
+        # Live resolves, and no exact record is stale in testing or [extra]. [extra] was also
+        # asked for every held conflict of live (A2), and has each below the series' bound.
         self.assertEqual(s.live_resolution, Resolution(True, []))
         table = s.records_table[live.sources.recipes.commit]
-        self.assertEqual(set(s.extra_versions), names_asked_of_extra(s, live, c))
+        held = live.pins["plasma_held_conflicts"]
+        self.assertEqual(set(s.extra_versions), names_asked_of_extra(s, live, c) | set(held))
+        self.assertEqual({name: s.extra_versions[name] for name in held},
+                         {name: live.pins["plasma_group"][name] for name in held})
+        self.assertTrue(all(vercmp(s.extra_versions[name], live.pins["bounds"][1]) < 0
+                            for name in held if name not in live.pins["epoch"]))
         self.assertEqual(link_gaps(c, s.extra_versions), LinkGaps([], []))
         self.assertEqual(set(s.testing_versions),
                          {row.package for row in table if row.mode in ("exact", "ignore")})
@@ -177,6 +183,33 @@ class BaseStateTest(unittest.TestCase):
         self.assertEqual((s.branches, s.runs, s.open_reports), ([], [], set()))
         self.assertTrue(all(key[2] != ARCH_LANE or v.description == "set=157"
                             for key, v in s.statuses.items()))
+
+    def test_live_with_an_approved_fork_update(self):
+        s = load_state("live-157-fork-update-160")
+        base = load_state("live-157-candidate-160")
+        live, c = s.live, s.candidates[160]
+        self.assertEqual(live, base.live)
+        # Only the fork changed: a new commit and tag, and kwin-fusion's pkgver from that tag.
+        k2 = Source("archledger/kwin", "b2" * 20, "v6.8.4-pf2")
+        self.assertEqual(c.sources, replace(live.sources, kwin=k2))
+        self.assertEqual({p.name: p.version for p in c.packages},
+                         {p.name: p.version.replace("6.8.4.pf1", "6.8.4.pf2")
+                          for p in base.candidates[160].packages})
+        self.assertEqual(vercmp("6.8.4.pf2", "6.8.4.pf1"), 1)
+        # Approved over live as rule 1 and promote.sh derive it, and otherwise ready.
+        self.assertEqual(required(c, live, fork_update=True).keys(),
+                         {(k2.repo, k2.commit, ARCH_LANE), (k2.repo, k2.commit, FEDORA_LANE)})
+        self.assert_approved(s, c, live)
+        for key in required(c, live, fork_update=True):
+            self.assertIn(key, s.statuses)
+        self.assertEqual(link_gaps(c, s.extra_versions), LinkGaps([], []))
+        self.assertEqual(stale_records(c, s.records_table[c.sources.recipes.commit],
+                                       s.extra_versions), [])
+        same = ("live_resolution", "candidate_resolution", "artifact_ok", "current",
+                "extra_versions", "testing_versions", "records_table")
+        self.assertEqual([getattr(s, f) for f in same], [getattr(base, f) for f in same])
+        self.assertEqual(set(s.statuses) - set(base.statuses),
+                         set(required(c, live, fork_update=True)))
 
 
 class FormatTest(unittest.TestCase):
@@ -196,6 +229,21 @@ class FormatTest(unittest.TestCase):
         self.assertEqual(versions["kwin-fusion"], "6.8.5.pf1-161")
         self.assertEqual(versions["plasma-fusion-full"], "0.9.1-161")
         self.assertEqual(c.packages[0].file, "kwin-fusion-6.8.5.pf1-161-x86_64.pkg.tar.zst")
+        # changed_manifest does the same to a loaded manifest, and the original stays as it was.
+        before = asdict(c)
+        d = changed_manifest(c, {"set": 162, "linked.kconfig": "6.34.0"},
+                             {"plasma-fusion": "0.9.2"})
+        self.assertEqual(asdict(c), before)
+        self.assertEqual((d.set, d.target, d.sources, d.linked["kconfig"]),
+                         (162, "extra", c.sources, "6.34.0"))
+        versions = {p.name: p.version for p in d.packages}
+        self.assertEqual((versions["kwin-fusion"], versions["plasma-fusion"]),
+                         ("6.8.5.pf1-162", "0.9.2-162"))
+        self.assertEqual(changed_manifest(c), c)
+        for change, pkgver in (({"source.kwin.tag": "v6.8.5-pf2"}, {}), ({"set": 100}, {}),
+                               ({}, {"kwin": "6.8.5"})):
+            with self.subTest(change=change, pkgver=pkgver), self.assertRaises(ValueError):
+                changed_manifest(c, change, pkgver)
 
     def test_a_base_gives_every_field_the_file_does_not(self):
         base = load_state("live-157-candidate-160")
