@@ -20,6 +20,7 @@ cat >"$work/fake/gh" <<'FAKE'
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -36,12 +37,24 @@ def fail(message):
     sys.exit(1)
 
 
+# gh may see the GitHub token it authenticates with, and no other credential.
+secrets = [n for n in os.environ if re.search(r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|KEY",
+                                              n, re.IGNORECASE)
+           and n not in ("GH_TOKEN", "GITHUB_TOKEN")]
+if secrets:
+    fail(f"fake gh: credentials in the environment: {sorted(secrets)}")
+if os.getenv("FAKE_GH_AUTH") and (os.getenv("GH_TOKEN"), os.getenv("GITHUB_TOKEN")) != (
+        "test-gh", "test-github"):
+    fail("fake gh: the GitHub token did not reach gh")
+
+
 def releases():
     found = [json.loads(p.read_text()) for p in (state / "releases").glob("*.json")]
     return sorted(found, key=lambda r: (r["created_at"], r["id"]), reverse=True)
 
 
 def save(release):
+    (state / "releases").mkdir(exist_ok=True)
     (state / "releases" / f"{release['id']}.json").write_text(json.dumps(release))
 
 
@@ -94,9 +107,14 @@ if args[:1] == ["api"]:
     endpoint, rest = args[1], args[2:]
     if endpoint == f"{api}?per_page=100":
         assert rest == ["--paginate", "--slurp"], args
+        when = os.getenv("LIST_FAIL")
+        if when == "always" or (when == "after-edit" and (state / "edited").exists()):
+            fail("gh: Server Error (HTTP 500)")
         paged(releases())
     elif endpoint == f"{api}/latest":
         assert not rest, args
+        if status := os.getenv("LATEST_STATUS"):
+            fail(f"gh: simulated failure (HTTP {status})")
         if latest_id() is None:
             fail("gh: Not Found (HTTP 404)")
         print(json.dumps(next(r for r in releases() if r["id"] == latest_id())))
@@ -116,6 +134,8 @@ if args[:1] == ["api"]:
         wanted = int(endpoint[len(api) + 1:].split("/", 1)[0])
         paged(assets(next(r for r in releases() if r["id"] == wanted)))
     elif endpoint.startswith(f"{api}/") and endpoint[len(api) + 1:].isdigit() and not rest:
+        if os.getenv("FAIL_RELEASE_GET"):
+            fail("gh: Bad Gateway (HTTP 502)")
         wanted = int(endpoint[len(api) + 1:])
         print(json.dumps(next(r for r in releases() if r["id"] == wanted)))
     else:
@@ -160,7 +180,12 @@ elif args[:2] == ["release", "edit"]:
         fail("simulated edit failure")
     release["draft"] = False
     save(release)
-    (state / "latest").write_text(str(release["id"]))
+    (state / "edited").touch()
+    if not os.getenv("EDIT_NOT_LATEST"):
+        (state / "latest").write_text(str(release["id"]))
+    if newer := os.getenv("EDIT_ADDS_NEWER"):
+        # Another live release appears between publishing and pruning.
+        save(dict(release, id=release["id"] + 1, tag_name=newer, created_at="2026-01-01T00:00:00Z"))
     if os.getenv("FAIL_EDIT") == "after":
         fail("simulated lost response")
 elif args[:2] == ["release", "delete"]:
@@ -180,6 +205,7 @@ FAKE
 cat >"$work/fake/curl" <<'FAKE'
 #!/usr/bin/env python3
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -187,6 +213,11 @@ args = sys.argv[1:]
 for log in (os.environ["CURL_LOG"], os.environ["GH_LOG"]):
     with open(log, "a") as out:
         print("curl " + " ".join(args), file=out)
+# The download is public: no token and no other credential.
+secrets = [n for n in os.environ if re.search(r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|KEY",
+                                              n, re.IGNORECASE)]
+if secrets:
+    sys.exit(f"fake curl: credentials in the environment: {sorted(secrets)}")
 if args != ["-q", "-fsSL", "--proto", "=https", "--max-time", "60", "--",
             "https://github.com/example/arch/releases/latest/download/set.json"]:
     sys.exit(f"unexpected fake curl arguments: {args!r}")
@@ -222,7 +253,7 @@ counter.write_text(str(number + 7))
 title = f"Plasma Fusion full profile, set {tag.removeprefix('live-')}"
 release = dict(id=number, tag_name=tag, name=os.getenv("SEED_TITLE", title),
                draft=draft == "draft", prerelease=prerelease == "prerelease", body="",
-               target_commitish="main", created_at=created)
+               target_commitish=os.getenv("SEED_TARGET", "main"), created_at=created)
 (state / "releases").mkdir(exist_ok=True)
 (state / "releases" / f"{number}.json").write_text(json.dumps(release))
 folder = state / "assets" / str(number)
@@ -270,6 +301,7 @@ PY
 
 query() { python "$work/query.py" "$@"; }
 seed() { python "$work/seed.py" "$@"; }
+set_latest() { printf '%s' "$(query id "$1")" >"$GH_STATE/latest"; }
 
 GNUPGHOME=$(mktemp -d "$work/gpg.XXXXXX")
 export GNUPGHOME
@@ -519,7 +551,12 @@ check_first_publication_needs_flag() {
 
 check_refuses_not_newer() {
   restore_state 157
-  run_publish 2 'live-157 is already published' "$s157"
+  # Published, latest and identical, but its first publication needs --first to resume.
+  run_publish 2 'rerun its first publication with --first' "$s157"
+  no_mutations
+  # Another signing of set 157 is not what live-157 holds.
+  make_live "$work/s157b" 157
+  run_publish 2 'live-157 is published but differs from the signed set' "$work/s157b" --first
   no_mutations
   make_live "$work/s156" 156
   run_publish 2 'not newer than live set 157' "$work/s156"
@@ -611,6 +648,8 @@ assert len(create) == 1 and uploads and len(edits) == 1, rows
 assert rows[edits[0]] == "release edit live-158 --repo example/arch --draft=false --latest"
 assert [r for r in rows if "--latest" in r] == [rows[edits[0]]], rows
 assert create[0] < min(uploads) and max(uploads) < edits[0] < min(curls), rows
+# GitHub's latest release is read back after the edit, before the download.
+assert "api repos/example/arch/releases/latest" in rows[edits[0]:min(curls)], rows
 # Every asset of the draft is read back by its ID after the last upload, before publishing:
 # both sets' packages and signatures, the four database files, set.json and the key.
 assert len([i for i in reads if max(uploads) < i < edits[0]]) == 9 * 4 + 6, rows
@@ -644,6 +683,15 @@ PY
   restore_state 157
   FAIL_EDIT=after run_publish 0 '' "$s158"
   test "$(query latest)" = live-158
+  # The edit failed and the release cannot be read: only GitHub's latest can settle it.
+  restore_state 157
+  FAIL_EDIT=before FAIL_RELEASE_GET=1 run_publish 6 'state cannot be read' "$s158"
+  test "$(query draft live-158)" = true
+  test "$(query latest)" = live-157
+  test ! -s "$CURL_LOG"
+  restore_state 157
+  FAIL_EDIT=after FAIL_RELEASE_GET=1 run_publish 0 '' "$s158"
+  test "$(query latest)" = live-158
   echo "  OK check_publishes_latest_only_after_full_upload: draft, every asset, then --latest"
 }
 
@@ -676,6 +724,17 @@ check_refuses_when_draft_assets_differ() {
   SEED_TITLE='Something else' seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
   run_publish 5 'title' "$s158"
   no_mutations
+  test "$(query draft live-158)" = true
+  restore_state 157
+  SEED_TARGET=feature seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
+  run_publish 5 'target' "$s158"
+  no_mutations
+  test "$(query draft live-158)" = true
+  restore_state 157
+  seed live-158 draft prerelease 2026-12-20T00:00:00Z >/dev/null
+  run_publish 5 'prerelease' "$s158"
+  no_mutations
+  test "$(query draft live-158)" = true
   restore_state 157
   seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
   seed live-158 draft full 2026-12-20T00:00:01Z >/dev/null
@@ -692,18 +751,26 @@ check_refuses_when_draft_assets_differ() {
 
 check_refuses_inconsistent_baseline() {
   restore_state 158
-  python - <<'PY'
-import json
-import os
-from pathlib import Path
-
-state = Path(os.environ["GH_STATE"])
-old = next(json.loads(p.read_text()) for p in (state / "releases").glob("*.json")
-           if json.loads(p.read_text())["tag_name"] == "live-157")
-(state / "latest").write_text(str(old["id"]))
-PY
+  set_latest live-157
   run_publish 2 'latest release is not live-158' "$s159"
   no_mutations
+  # Only a confirmed absence (HTTP 404) of a latest release permits the first publication.
+  local status
+  for status in 500 403; do
+    reset_state
+    LATEST_STATUS=$status run_publish 2 '' "$s157" --first
+    no_mutations
+    test "$(query tags)" = ''
+  done
+  restore_state 157
+  LIST_FAIL=always run_publish 2 '' "$s158"
+  no_mutations
+  test "$(query latest)" = live-157
+  # An unreadable listing is not an empty one.
+  reset_state
+  LIST_FAIL=always run_publish 2 '' "$s157" --first
+  no_mutations
+  test "$(query tags)" = ''
   restore_state 157
   seed live-150 published prerelease 2026-11-01T00:00:00Z >/dev/null
   run_publish 2 'prerelease' "$s158"
@@ -753,12 +820,27 @@ PY
     live-102\ draft live-102\ published live-99\ draft \
     live-{104..113}\ published nightly\ published | LC_ALL=C sort)"
   test "$(query latest)" = live-113
+  # Failures after a verified publication exit 13; the set stays published and latest, and a
+  # rerun with the same output resumes the pruning.
   restore_state prune
-  FAIL_DELETE=live-101 run_publish 2 'published and verified' "$s113"
+  FAIL_DELETE=live-101 run_publish 13 'published and verified: live-113' "$s113"
   grep -Fqx 'Deleted live-103 and its tag' "$work/output"
+  test "$(query draft live-113)" = false
   test "$(query latest)" = live-113
   if grep -q 'live-103 ' <<<"$(query tags)"; then exit 1; fi
   grep -Fqx 'live-101 published' <<<"$(query tags)"
+  run_publish 0 '' "$s113"
+  if grep -Eq '^release (create|upload|edit)' "$GH_LOG"; then exit 1; fi
+  same "$(sed -n 's/^release delete \(live-[0-9]*\) .*/\1/p' "$GH_LOG")" live-101
+  restore_state prune
+  LIST_FAIL=after-edit run_publish 13 'published and verified: live-113' "$s113"
+  test "$(query latest)" = live-113
+  if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
+  restore_state prune
+  EDIT_ADDS_NEWER=live-114 run_publish 13 'published and verified: live-113' "$s113"
+  grep -Fq 'not the newest live release' "$work/output"
+  test "$(query latest)" = live-113
+  if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
   rm -rf "$s112" "$s113"
   echo "  OK check_prunes_to_ten: newest ten by set number; never candidates, drafts or others"
 }
@@ -776,6 +858,12 @@ check_verifies_latest_after_publish() {
   restore_state 157
   CURL_STALE=2 CURL_STALE_FILE=$s157/set.json run_publish 0 '' "$s158"
   test "$(wc -l <"$CURL_LOG")" = 3
+  # Published, but GitHub's latest release is still another one: no download, exit 6.
+  restore_state 157
+  EDIT_NOT_LATEST=1 run_publish 6 "live-158 is not GitHub's latest release" "$s158"
+  test "$(query draft live-158)" = false
+  test "$(query latest)" = live-157
+  test ! -s "$CURL_LOG"
   restore_state 157
   PUBLISH_LIVE_INTERVAL=ten run_publish 2 'PUBLISH_LIVE_INTERVAL' "$s158"
   no_gh
@@ -800,6 +888,85 @@ PY
   echo "  OK check_verifies_latest_after_publish: exit 6 after 5 tries 10 s apart, no rollback"
 }
 
+no_release_change() {
+  if grep -Eq '^release ' "$GH_LOG"; then
+    cat "$GH_LOG" >&2
+    echo "expected no release change" >&2
+    exit 1
+  fi
+}
+
+# R35: a published live-R that is latest and byte for byte the signed output resumes with the
+# latest check and pruning; anything else about a published live-R is refused.
+check_resumes_after_publication() {
+  reset_state
+  CURL_FAIL=1 run_publish 6 'no automatic rollback' "$s157" --first
+  run_publish 0 'live-157 is already published' "$s157" --first
+  no_release_change
+  test "$(grep -c '^curl ' "$GH_LOG")" = 1
+  # Every asset of live-157 is read back by its ID before the resumed check.
+  test "$(grep -c '^api repos/example/arch/releases/assets/' "$GH_LOG")" = 24
+
+  restore_state 157
+  CURL_FAIL=1 run_publish 6 'no automatic rollback' "$s158"
+  save_state published-158
+  run_publish 0 'live-158 is already published' "$s158"
+  no_release_change
+  # set 157's manifest, database, signature, packages and signatures, then all 42 of live-158
+  test "$(grep -c '^api repos/example/arch/releases/assets/' "$GH_LOG")" = $((21 + 42))
+  test "$(query latest)" = live-158
+
+  restore_state published-158
+  set_latest live-157
+  run_publish 2 'live-158 is published but is not the latest release' "$s158"
+  no_mutations
+  local folder pkg=plasma-fusion-style-0.9.1-158-x86_64.pkg.tar.zst
+  restore_state published-158
+  folder=$GH_STATE/assets/$(query id live-158)
+  python - "$folder/$pkg" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = path.read_bytes()
+path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+PY
+  run_publish 2 'live-158 is published but differs from the signed set' "$s158"
+  no_mutations
+  restore_state published-158
+  printf 'not part of the set\n' >"$GH_STATE/assets/$(query id live-158)/README"
+  run_publish 2 'live-158 is published but differs from the signed set' "$s158"
+  no_mutations
+  restore_state published-158
+  seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
+  run_publish 2 'a draft also claims live-158' "$s158"
+  no_mutations
+  restore_state published-158
+  run_publish 2 'only for the first publication' "$s158" --first
+  no_mutations
+  echo "  OK check_resumes_after_publication: only an identical, latest live-R resumes"
+}
+
+# R36: gh and curl never see the signing key; only gh sees the GitHub token.
+check_keeps_secrets_from_children() {
+  restore_state 157
+  ARCH_REPO_SIGNING_KEY=not-a-key OTHER_SECRET=x GH_ENTERPRISE_TOKEN=y GH_TOKEN=test-gh \
+    GITHUB_TOKEN=test-github FAKE_GH_AUTH=1 run_publish 0 '' "$s158"
+  grep -q '^release edit ' "$GH_LOG"
+  test "$(grep -c '^curl ' "$GH_LOG")" = 1
+  test "$(query latest)" = live-158
+  echo "  OK check_keeps_secrets_from_children: no signing key or other credential in gh or curl"
+}
+
+check_documents_exit_codes() {
+  local code
+  bash bin/publish-live.sh --help >"$work/help"
+  for code in 0 2 5 6 13; do
+    grep -Eq "^  $code +[a-z]" "$work/help"
+  done
+  echo "  OK check_documents_exit_codes: --help lists 0, 2, 5, 6 and 13"
+}
+
 check_verifies_what_it_publishes
 check_first_publication_needs_flag
 check_refuses_not_newer
@@ -809,3 +976,6 @@ check_refuses_when_draft_assets_differ
 check_refuses_inconsistent_baseline
 check_prunes_to_ten
 check_verifies_latest_after_publish
+check_resumes_after_publication
+check_keeps_secrets_from_children
+check_documents_exit_codes

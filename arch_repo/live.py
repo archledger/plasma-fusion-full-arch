@@ -5,9 +5,9 @@
 Users' Server is releases/latest/download, so publishing the release switches the database, its
 signatures and the packages at once. Before any change the publisher verifies what it publishes
 and the previous live set it carries. It builds the release as a draft, reads every asset back by
-its ID, and only then publishes it as latest. Exit codes: 2 refused or failed before publishing,
-5 the draft differs from the expected assets (it stays a draft), 6 published but
-releases/latest/download/set.json did not serve this set.
+its ID, and only then publishes it as latest. A rerun that finds live-<R> already published,
+latest and byte-identical resumes with the checks after publication. EXIT_CODES lists the
+exit statuses.
 """
 
 import argparse
@@ -39,6 +39,21 @@ INTERVAL = 10  # seconds between them; PUBLISH_LIVE_INTERVAL overrides it for te
 # gpgv status codes that make a signature unacceptable even when GOODSIG or VALIDSIG appears.
 REFUSED = frozenset("BADSIG ERRSIG EXPSIG EXPKEYSIG REVKEYSIG KEYEXPIRED KEYREVOKED "
                     "NO_PUBKEY SIGEXPIRED".split())
+# Environment names that can carry credentials, ARCH_REPO_SIGNING_KEY among them. gh keeps only
+# the GitHub token it authenticates with; curl, gpg and gpgv get none of them.
+CREDENTIAL = re.compile(r"TOKEN|SECRET|PASSWORD|PASSPHRASE|CREDENTIAL|KEY", re.IGNORECASE)
+GH_AUTH = ("GH_TOKEN", "GITHUB_TOKEN")
+EXIT_CODES = """\
+exit status:
+  0   live-<R> is published, latest and served by releases/latest/download, and live
+      releases beyond the newest 10 are pruned
+  2   refused or stopped before any published release changed; a draft live-<R> may
+      remain, and a rerun with the same OUTDIR resumes it
+  5   the draft live-<R> differs from the signed set; it stays a draft
+  6   live-<R> may be published, but GitHub's latest release or
+      releases/latest/download/set.json is not this set; nothing is rolled back or pruned
+  13  published and verified, but pruning failed; a rerun with the same OUTDIR resumes it
+"""
 
 
 class DraftMismatch(ValueError):
@@ -46,7 +61,11 @@ class DraftMismatch(ValueError):
 
 
 class LatestUnverified(ValueError):
-    """The release is published, but latest does not serve this set: exit 6."""
+    """live-R may be published, but GitHub's latest or its download is not this set: exit 6."""
+
+
+class AfterPublication(ValueError):
+    """Something failed after a verified publication: exit 13."""
 
 
 class Verifier:
@@ -62,6 +81,10 @@ class Verifier:
         self.key = regular(keys / KEY)
         armored = self.key.read_bytes()
         gpg = ["gpg", "--no-options", "--batch", "--no-autostart", "--homedir", str(home)]
+        # No PATH on purpose. With a PATH-less environment subprocess looks gpg and gpgv up in
+        # os.defpath (/bin:/usr/bin) only, so a directory the caller puts first on PATH cannot
+        # substitute them. If they are not there the call raises FileNotFoundError (exit 2):
+        # verification fails closed.
         env = {"GNUPGHOME": str(home)}
         listing = subprocess.run([*gpg, "--with-colons", "--show-keys"], input=armored,
                                  capture_output=True, env=env, check=True).stdout.decode()
@@ -81,7 +104,7 @@ class Verifier:
         result = subprocess.run(
             ["gpgv", "--homedir", str(self.home), "--keyring", str(self.keyring),
              "--status-fd", "1", str(signature), str(data)],
-            capture_output=True, env={"GNUPGHOME": str(self.home)})
+            capture_output=True, env={"GNUPGHOME": str(self.home)})  # No PATH: see __init__.
         lines = [line.split() for line in result.stdout.decode(errors="replace").splitlines()
                  if line.startswith("[GNUPG:] ")]
         codes = [line[1] for line in lines if len(line) > 1]
@@ -185,28 +208,36 @@ def published_live(listing: list[dict]) -> dict[int, dict]:
     return live
 
 
-def previous_set(args, releases: str, live: dict[int, dict], number: int) -> int | None:
-    """P, the newest live set, after checking that it is GitHub's latest; None only with --first."""
+def baseline(args, releases: str, live: dict[int, dict], number: int) -> tuple[int | None, bool]:
+    """(P, resume). P is the newest live set below R, None only for the first publication
+    (--first). resume is true when live-R itself is the newest live release; it must then be
+    GitHub's latest, as live-P must be otherwise. Only HTTP 404 confirms that nothing is latest."""
     latest = gh("api", f"{releases}/latest", allow=404)
     latest = decode(latest) if latest is not None else None
-    if not live:
-        if not args.first:
-            raise ValueError("no live release exists; the first publication needs --first")
+    newest = max(live, default=None)
+    if newest is not None and number < newest:
+        raise ValueError(f"set {number} is not newer than live set {newest}")
+    resume = number == newest
+    previous = max((n for n in live if n < number), default=None)
+    if previous is None and not args.first:
+        if resume:
+            raise ValueError(f"live-{number} is the only live release; "
+                             "rerun its first publication with --first")
+        raise ValueError("no live release exists; the first publication needs --first")
+    if previous is not None and args.first:
+        raise ValueError(f"live set {previous} exists; --first is only for the first publication")
+    current = live[number] if resume else live.get(previous)
+    if current is None:
         if latest is not None:
             raise ValueError("another release is marked latest; "
                              "refusing to replace it with the first live set")
-        return None
-    previous = max(live)
-    if args.first:
-        raise ValueError(f"live set {previous} exists; --first is only for the first publication")
-    if number == previous:
-        raise ValueError(f"live-{number} is already published")
-    if number < previous:
-        raise ValueError(f"set {number} is not newer than live set {previous}")
-    if not (isinstance(latest, dict) and latest.get("id") == live[previous]["id"]
-            and latest.get("tag_name") == f"live-{previous}"):
+        return None, False
+    if not (isinstance(latest, dict) and latest.get("id") == current["id"]
+            and latest.get("tag_name") == current["tag_name"]):
+        if resume:
+            raise ValueError(f"live-{number} is published but is not the latest release")
         raise ValueError(f"the latest release is not live-{previous}, the newest live set")
-    return previous
+    return previous, resume
 
 
 def download(releases: str, asset: dict) -> bytes:
@@ -271,30 +302,31 @@ def find_draft(listing: list[dict], tag: str, title: str) -> dict | None:
     return draft
 
 
-def check_draft(tag: str, inventory: list[dict], expected: dict[str, tuple[Path, str]],
-                releases: str | None = None) -> set[str]:
-    """The draft's assets that match; with releases, require all of them and read each back."""
+def check_assets(label: str, inventory: list[dict], expected: dict[str, tuple[Path, str]],
+                 releases: str | None = None) -> set[str]:
+    """The release's assets that match; with releases, require all of them and read each back.
+    A difference raises DraftMismatch, which a published release's caller turns into exit 2."""
     seen = set()
     for asset in inventory:
         name = asset.get("name")
         if not (isinstance(name, str) and ASSET.fullmatch(name) and name in expected):
-            raise DraftMismatch(f"draft {tag} holds an unexpected asset")
+            raise DraftMismatch(f"{label} holds an unexpected asset")
         if name in seen:
-            raise DraftMismatch(f"draft {tag} holds {name} twice")
+            raise DraftMismatch(f"{label} holds {name} twice")
         path, sha = expected[name]
         if asset.get("state") != "uploaded":
-            raise DraftMismatch(f"draft {tag}: {name} is an incomplete upload")
+            raise DraftMismatch(f"{label}: {name} is an incomplete upload")
         if (asset.get("size") != path.stat().st_size
                 or asset.get("digest") not in (None, f"sha256:{sha}")):
-            raise DraftMismatch(f"draft {tag}: {name} differs from the set")
+            raise DraftMismatch(f"{label}: {name} differs from the set")
         seen.add(name)
     if releases is not None:
         if seen != expected.keys():
-            raise DraftMismatch(f"draft {tag} lacks {sorted(expected.keys() - seen)}")
+            raise DraftMismatch(f"{label} lacks {sorted(expected.keys() - seen)}")
         # The digest field can be null; the bytes read back by asset ID decide.
         for asset in inventory:
             if hashlib.sha256(download(releases, asset)).hexdigest() != expected[asset["name"]][1]:
-                raise DraftMismatch(f"draft {tag}: {asset['name']} differs from the set")
+                raise DraftMismatch(f"{label}: {asset['name']} differs from the set")
     return seen
 
 
@@ -328,8 +360,8 @@ def retry_interval() -> int:
 def verify_latest(repo: str, number: int, data: bytes, interval: int) -> None:
     """What users download: releases/latest/download/set.json must be set NUMBER's bytes."""
     url = f"https://github.com/{repo}/releases/latest/download/set.json"
-    # The download is public; no token goes to curl.
-    env = {name: value for name, value in os.environ.items() if not name.endswith("TOKEN")}
+    # The download is public: no token and no other credential goes to curl.
+    env = {name: value for name, value in os.environ.items() if not CREDENTIAL.search(name)}
     for attempt in range(TRIES):
         if attempt:
             time.sleep(interval)
@@ -342,6 +374,8 @@ def verify_latest(repo: str, number: int, data: bytes, interval: int) -> None:
 
 
 def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> None:
+    """Publish the checked draft as latest, then require GitHub's latest release to be it."""
+    unknown = False
     try:
         gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest")
     except ValueError:
@@ -349,11 +383,23 @@ def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> None:
             state = decode(gh("api", f"{releases}/{draft_id}"))
         except ValueError:
             state = None
-        if not (isinstance(state, dict) and state.get("draft") is False):
-            raise ValueError(f"gh release edit failed; {tag} is still a draft or its state is "
-                             "unknown. Check it, then rerun to resume") from None
-        print(f"gh release edit failed, but {tag} is published; checking latest",
+        if isinstance(state, dict) and state.get("draft") is True:
+            raise ValueError(f"gh release edit failed; {tag} is still a draft. "
+                             "Rerun to resume") from None
+        unknown = not (isinstance(state, dict) and state.get("draft") is False)
+        print(f"gh release edit failed; checking whether {tag} is published and latest",
               file=sys.stderr)
+    try:
+        latest = gh("api", f"{releases}/latest", allow=404)
+        latest = decode(latest) if latest is not None else None
+    except ValueError:
+        latest = None
+    if not (isinstance(latest, dict) and latest.get("id") == draft_id):
+        if unknown:
+            raise LatestUnverified(f"gh release edit failed and {tag}'s state cannot be read; it "
+                                   "may be published. Check releases/latest before rerunning")
+        raise LatestUnverified(f"{tag} is not GitHub's latest release after publishing; "
+                               "no automatic rollback, nothing was pruned")
 
 
 def prune(repo: str, releases: str, number: int) -> None:
@@ -369,8 +415,7 @@ def prune(repo: str, releases: str, number: int) -> None:
             live.setdefault(int(match[1]), []).append(release)
     newest = sorted(live, reverse=True)
     if newest[:1] != [number]:
-        raise ValueError(f"live-{number} is published and verified, but it is not the newest "
-                         "live release; nothing was pruned")
+        raise ValueError(f"live-{number} is not the newest live release; nothing was pruned")
     failed = []
     for old in newest[KEEP:]:
         tag = f"live-{old}"
@@ -384,8 +429,8 @@ def prune(repo: str, releases: str, number: int) -> None:
         except ValueError:
             failed.append(tag)
     if failed:
-        raise ValueError(f"live-{number} is published and verified, but deleting "
-                         f"{', '.join(failed)} failed; the next publication prunes again")
+        raise ValueError(f"deleting {', '.join(failed)} failed; a rerun or the next publication "
+                         "prunes again")
 
 
 def publish(args) -> None:
@@ -402,8 +447,13 @@ def publish(args) -> None:
 
         listing = release_list(releases)
         live = published_live(listing)
-        previous = previous_set(args, releases, live, number)
-        draft = find_draft(listing, tag, title)
+        previous, resume = baseline(args, releases, live, number)
+        draft = None
+        if not resume:
+            draft = find_draft(listing, tag, title)
+        elif any(r["draft"] and (r["tag_name"] == tag or r.get("name") == title)
+                 for r in listing):
+            raise ValueError(f"a draft also claims {tag}; a maintainer must remove it")
         carried = []
         if previous is not None:
             (scratch / "previous").mkdir()
@@ -416,38 +466,63 @@ def publish(args) -> None:
                 raise ValueError(f"{path.name!r} cannot be uploaded under its own name")
             expected[path.name] = (path, digest(path))
 
-        if draft is None:
-            text = scratch / "notes.md"
-            text.write_text(notes(manifest, previous))
-            gh("release", "create", tag, "--repo", args.repo, "--draft", "--target", "main",
-               "--title", title, "--notes-file", str(text))
-            draft = find_draft(release_list(releases), tag, title)
+        if resume:
+            # A rerun after exit 6 or 13: live-R must be exactly this output, read back by ID.
+            try:
+                check_assets(tag, asset_list(releases, live[number]["id"]), expected, releases)
+            except DraftMismatch as error:
+                raise ValueError(f"{tag} is published but differs from the signed set: "
+                                 f"{error}") from None
+            print(f"{tag} is already published as the latest release with exactly these "
+                  "assets; checking the download again")
+        else:
             if draft is None:
-                raise ValueError(f"the new draft {tag} is not listed")
-        draft_id = positive_int(draft["id"])
-        # An interrupted run resumes only if every asset already there is exactly expected.
-        present = check_draft(tag, asset_list(releases, draft_id), expected)
-        missing = [str(path.absolute()) for name, (path, _) in sorted(expected.items())
-                   if name not in present]
-        if missing:
-            gh("release", "upload", tag, "--repo", args.repo, *missing)
-        check_draft(tag, asset_list(releases, draft_id), expected, releases)
-
-        publish_draft(args.repo, releases, tag, draft_id)
+                text = scratch / "notes.md"
+                text.write_text(notes(manifest, previous))
+                gh("release", "create", tag, "--repo", args.repo, "--draft", "--target", "main",
+                   "--title", title, "--notes-file", str(text))
+                draft = find_draft(release_list(releases), tag, title)
+                if draft is None:
+                    raise ValueError(f"the new draft {tag} is not listed")
+            draft_id = positive_int(draft["id"])
+            label = f"draft {tag}"
+            # An interrupted run resumes only if every asset already there is exactly expected.
+            present = check_assets(label, asset_list(releases, draft_id), expected)
+            missing = [str(path.absolute()) for name, (path, _) in sorted(expected.items())
+                       if name not in present]
+            if missing:
+                gh("release", "upload", tag, "--repo", args.repo, *missing)
+            check_assets(label, asset_list(releases, draft_id), expected, releases)
+            publish_draft(args.repo, releases, tag, draft_id)
         verify_latest(args.repo, number, data, interval)
     print(f"Published {tag}; releases/latest/download serves set {number}")
-    prune(args.repo, releases, number)
+    try:
+        prune(args.repo, releases, number)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        raise AfterPublication(f"published and verified: {tag}; {error}") from None
+
+
+def scrub_environment() -> None:
+    """Before any child starts, drop ARCH_REPO_SIGNING_KEY and every other credential-like
+    variable except gh's own token. verify_latest keeps the token from curl as well."""
+    for name in list(os.environ):
+        if CREDENTIAL.search(name) and name not in GH_AUTH:
+            del os.environ[name]
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="publish-live", description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(prog="publish-live", description=__doc__.split("\n")[0],
+                                     epilog=EXIT_CODES,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", required=True, help="OWNER/NAME")
     parser.add_argument("--keys-dir", type=Path, required=True,
                         help="FINGERPRINT and plasma-fusion-full-arch.asc")
     parser.add_argument("--first", action="store_true",
-                        help="the first live publication; refused once any live set exists")
+                        help="the first live publication, or a rerun of it; refused once an "
+                        "older live set exists")
     parser.add_argument("outdir", type=Path, help="sign-set.sh --db plasma-fusion-full output")
     args = parser.parse_args()
+    scrub_environment()
     try:
         if not REPO.fullmatch(args.repo):
             raise ValueError("expected a repository as OWNER/NAME")
@@ -457,6 +532,8 @@ def main() -> int:
         reason, status = str(error), 5
     except LatestUnverified as error:
         reason, status = str(error), 6
+    except AfterPublication as error:
+        reason, status = str(error), 13
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError,
             subprocess.SubprocessError) as error:
         reason, status = str(error), 2

@@ -110,8 +110,9 @@ The release starts as a draft holding the set's files, `plasma-fusion-full-arch.
 packages and signatures. A client that read P's database just before the switch still finds
 those packages under `releases/latest/download`. The publisher reads every asset of the draft
 back by its ID and compares the bytes, since GitHub's `digest` field may be null. Only then does
-it run `gh release edit live-<R> --draft=false --latest`. GitHub never makes a draft or a
-prerelease latest, so the `candidates` prerelease cannot become latest.
+it run `gh release edit live-<R> --draft=false --latest`, and GitHub's latest release must then
+be that release. GitHub never makes a draft or a prerelease latest, so the `candidates`
+prerelease cannot become latest.
 
 It then downloads `releases/latest/download/set.json` with curl, up to 5 times 10 seconds apart,
 and compares it with the published `set.json`. Finally it keeps the newest 10 live releases by
@@ -119,30 +120,47 @@ set number and deletes older ones with `gh release delete live-<N> --cleanup-tag
 deletes `candidates`, drafts or other names. It also keeps a live release whose tag a draft
 shares, because gh looks a tag up among drafts and published releases alike.
 
-Exit codes: 2 for a refusal or failure before publishing, or a failed pruning after it, which
-the message says; 5 when the draft's names or bytes differ from the expected list; 6 when latest
-does not serve the set after publishing. Tests shorten the wait with `PUBLISH_LIVE_INTERVAL`
-(whole seconds); the workflow does not set it.
+The signing key never reaches gh, curl or gpg: before any child starts, the publisher drops
+`ARCH_REPO_SIGNING_KEY` and every other variable whose name suggests a credential, except gh's
+`GH_TOKEN` and `GITHUB_TOKEN`. curl gets no token at all.
+
+Exit codes (also in `bin/publish-live.sh --help`):
+
+- 0: `live-<R>` is published, latest and served by `releases/latest/download`, and older live
+  releases are pruned.
+- 2: refused, or stopped before any published release changed. A draft `live-<R>` may remain;
+  a rerun with the same output resumes it.
+- 5: the draft's names or bytes differ from the expected list. It stays a draft.
+- 6: `live-<R>` may be published, but GitHub's latest release or the download is not this set.
+  Nothing is rolled back or pruned.
+- 13: published and verified, but pruning failed. The message starts with `published and
+  verified:`.
+
+Tests shorten the wait with `PUBLISH_LIVE_INTERVAL` (whole seconds); the workflow does not set
+it.
 
 ### Recovering a live publication
 
-- Exit 2 before publishing leaves every live release as it was. An interrupted run can leave
-  the draft `live-<R>`. Rerunning with the same signed output resumes it: it keeps the assets
-  that match exactly, uploads the rest and publishes. After a failed
-  `gh release edit`, the publisher reads the release: a draft exits 2 and resumes the same way,
-  and a published release goes on to the latest check.
+- Exit 2 leaves every published release as it was. An interrupted run can leave the draft
+  `live-<R>`. Rerunning with the same signed output resumes it: it keeps the assets that match
+  exactly, uploads the rest and publishes. After a failed `gh release edit`, the publisher
+  reads the release: a draft exits 2 and resumes the same way. A published release, or one
+  whose state cannot be read, goes on to the latest check.
 - Exit 5 leaves the draft unpublished. A draft with an unexpected, incomplete or different
-  asset, another title or another target is never reused. Inspect it, delete it
-  (`gh release delete live-<R>`; a draft has no tag yet) and rerun. Two drafts that could be
-  `live-<R>` stop the publisher until a maintainer removes one.
-- Exit 6: `live-<R>` is published and marked latest, but the download did not return its
-  `set.json`, perhaps through a slow CDN or another release marked latest. Nothing is rolled back
-  or pruned. Check `gh api repos/OWNER/NAME/releases/latest` and the download again. If the
-  release itself is wrong, the owner decides on a rollback, for example
-  `gh release edit live-<P> --latest`; `live-<P>` still holds P's database and packages.
-- A failed deletion while pruning exits 2 after a verified publication, and the next
-  publication prunes again. If gh deleted a release but not its tag, the tag stays for a
-  maintainer.
+  asset, another title, another target or the prerelease flag is never reused. Inspect it,
+  delete it (`gh release delete live-<R>`; a draft has no tag yet) and rerun. Two drafts that
+  could be `live-<R>` stop the publisher until a maintainer removes one.
+- Exit 6: `live-<R>` may be published, but GitHub's latest release is another one, or the
+  download did not return its `set.json` (a slow CDN, say). Nothing is rolled back or pruned.
+  Check `gh api repos/OWNER/NAME/releases/latest` and the download again. If the release itself
+  is wrong, the owner decides on a rollback, for example `gh release edit live-<P> --latest`;
+  `live-<P>` still holds P's database and packages.
+- Exit 13: published and verified, but listing or deleting old releases failed, or a newer live
+  release appeared. If gh deleted a release but not its tag, the tag stays for a maintainer.
+- After exit 6 or 13, rerun with the same signed output (and `--first` for the first set).
+  When `live-<R>` is published, GitHub's latest release, and every asset read back by its ID
+  equals the expected list, the publisher repeats the download check and pruning. A published
+  `live-<R>` that is not latest, differs in any asset, or has a draft claiming its tag exits 2.
 
 ## Sets
 
