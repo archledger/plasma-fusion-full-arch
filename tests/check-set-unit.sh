@@ -40,6 +40,25 @@ run_check 0 ''
 echo "  OK requested set"
 
 cp "$setdir/set.json" "$work/requested-set.json"
+cp "$work/inputs.json" "$work/request.json"
+sed 's/"v0.9.1"/null/' "$work/requested-set.json" >"$setdir/set.json"
+run_check 2 'tags'
+for tag in omitted '""' null; do
+  if [ "$tag" = omitted ]; then
+    sed 's/"pf_tag": "v0.9.1", //' "$work/request.json" >"$work/inputs.json"
+  else
+    sed "s/\"v0.9.1\"/$tag/" "$work/request.json" >"$work/inputs.json"
+  fi
+  run_check 2 'pf_tag'
+done
+sed -i 's/"signing": "repo"/"signing": "throwaway"/' "$work/inputs.json" "$setdir/set.json"
+run_check 0 ''
+sed 's/v0.9.1/v0.9.2/' "$work/request.json" >"$work/inputs.json"
+sed 's/v0.9.1/v0.9.2/' "$work/requested-set.json" >"$setdir/set.json"
+run_check 2 'pf_tag'
+mv "$work/request.json" "$work/inputs.json"
+echo "  OK only a trial can omit the intended Plasma Fusion tag"
+
 for field in run_url image approval; do
   python - "$work/requested-set.json" "$setdir/set.json" "$field" <<'PY'
 import json

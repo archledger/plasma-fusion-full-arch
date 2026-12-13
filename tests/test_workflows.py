@@ -60,14 +60,19 @@ SIGNING_ACTIONS = frozenset({"actions/checkout", "actions/download-artifact"})
 # The only actions the attest job may use: it holds id-token: write.
 ATTEST_ACTIONS = frozenset({"actions/download-artifact", "actions/attest-build-provenance"})
 # The only scripts its run: steps may hold, compared with whitespace normalised: the check that
-# the set number is digits, and the check that the download holds only the runner's regular files
+# the upload identity is valid, and the check that the download holds only runner-owned files
 # and directories. Anything else, however spelled, could run what it downloaded.
 ATTEST_SCRIPTS = (
     """\
 set -euo pipefail
-if ! [[ $SET =~ ^[0-9]+$ ]]; then
-  echo "set number '$SET' is not a whole number" >&2
-  exit 1
+if ! [[ $SET =~ ^[1-9][0-9]*$ && $ARTIFACT_ID =~ ^[1-9][0-9]*$ &&
+        $UPLOAD_ATTEMPT =~ ^[1-9][0-9]*$ && $ARTIFACT_DIGEST =~ ^[0-9a-f]{64}$ ]]; then
+  echo 'Invalid or missing set upload identity; dispatch a fresh build' >&2
+  exit 2
+fi
+if [[ $REPO_CANDIDATE = true && $GITHUB_RUN_ATTEMPT != "$UPLOAD_ATTEMPT" ]]; then
+  echo 'A repository candidate must be attested in its upload attempt' >&2
+  exit 2
 fi
 """,
     """\
@@ -623,18 +628,14 @@ def check_build_attestation(workflows, expected=None):
         if not uses(step, ATTEST):
             continue
         downloads = [s.get("with") or {} for s in steps[:i] if uses(s, DOWNLOAD)]
-        sets = [w for w in downloads
-                if re.fullmatch(r"set-\$\{\{\s*needs\.build\.outputs\.set\s*\}\}",
-                                str(w.get("name", "")))]
-        if not sets:
-            problems.append(f"{where}: no download of set-${{{{ needs.build.outputs.set }}}} "
-                            "before the attestation")
+        if len(downloads) != 1 or downloads[0] != {
+            "artifact-ids": "${{ needs.build.outputs.artifact-id }}",
+            "path": "set", "digest-mismatch": "error",
+        }:
+            problems.append(f"{where}: expected only this run's exact set artifact ID")
             continue
-        for key in ("run-id", "github-token", "repository"):
-            if key in sets[-1]:
-                problems.append(f"{where}: the download names {key}: not only this run's")
         subject = (step.get("with") or {}).get("subject-path")
-        want = f"{str(sets[-1].get('path', '')).rstrip('/')}/*.pkg.tar.zst"
+        want = "set/*.pkg.tar.zst"
         if subject != want:
             problems.append(f"{where}: subject-path {subject!r}, not {want!r}")
     return examined, problems
@@ -644,7 +645,14 @@ def check_set_artifact(workflows, expected=None):
     examined, steps, problems = job_steps(workflows)
     if steps is None:
         return examined, problems
-    uploads = [s.get("with") or {} for s in steps if uses(s, UPLOAD)]
+    all_steps = [s for workflow, _, job in jobs(workflows) if workflow.name == BUILD_WORKFLOW
+                 for s in job.get("steps", [])]
+    uploads = [s.get("with") or {} for s in all_steps if uses(s, UPLOAD)]
+    if any(w.get("overwrite", False) is not False for w in uploads):
+        problems.append(f"{BUILD_WORKFLOW}: an upload can overwrite the original")
+    if any("delete-artifact" in s.get("uses", "").lower()
+           or re.search(r"\bDELETE\b", script(s), re.IGNORECASE) for s in all_steps):
+        problems.append(f"{BUILD_WORKFLOW}: the original upload must not be deleted")
     sets = [w for w in uploads if str(w.get("name", "")).startswith("set-")]
     if len(sets) != 1:
         problems.append(f"{BUILD_WORKFLOW}: {BUILD_JOB}: {len(sets)} set-<R> uploads, not 1")
@@ -845,9 +853,101 @@ class PublishWorkflowTest(unittest.TestCase):
                     self.assert_required(step)
                 self.assert_order(job, validate, download)
 
+    def test_repo_candidate_requires_intended_pf_tag(self):
+        build = self.job("build")
+        check = self.step(build, "candidate-tag")
+        self.assertEqual(check["if"],
+                         "${{ inputs.kind == 'candidate' && inputs.signing == 'repo' }}")
+        self.assertFalse(continues_on_error(check))
+        self.assertEqual(check["env"], {"PF_TAG": "${{ inputs.pf_tag }}",
+                                        "PF_COMMIT": "${{ inputs.pf_commit }}"})
+        self.assert_order(build, self.step(build, "commits"), check,
+                          next(s for s in build["steps"] if "podman build " in script(s)))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "arch_repo").symlink_to(ROOT / "arch_repo")
+            (root / "plasma-fusion").mkdir()
+            git = root / "git"
+            git.write_text(f"""#!/bin/bash
+[[ "$*" = "-C plasma-fusion show {SHA}:packaging/arch/PKGBUILD" ]] || exit 1
+cat "{ROOT}/tests/fixtures/PKGBUILD-0.9.1-full"
+""")
+            git.chmod(0o755)
+            for tag in (None, "", " ", "v0.9.2", "v0.9.1"):
+                with self.subTest(tag=tag):
+                    env = {"PF_COMMIT": SHA, "PATH": f"{tmp}:/usr/bin:/bin"}
+                    if tag is not None:
+                        env["PF_TAG"] = tag
+                    result = subprocess.run(["bash", "-c", check["run"]], env=env, cwd=root,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, tag == "v0.9.1", result.stderr)
+
+    def test_candidate_preserves_upload_identity(self):
+        build = self.job("build")
+        self.assertEqual(build["outputs"]["artifact-digest"],
+                         "${{ steps.upload-set.outputs.artifact-digest }}")
+        self.assertEqual(build["outputs"]["upload-attempt"], "${{ github.run_attempt }}")
+        self.assertIs(self.step(build, "upload-set")["with"]["overwrite"], False)
+        self.assertFalse(continues_on_error(build))
+        first = self.step(build, "set")
+        self.assert_required(first)
+        self.assertEqual(first, build["steps"][0])
+        attest = self.job(ATTEST_JOB)
+        validate = self.step(attest, "validate-set")
+        self.assert_required(validate)
+        download = self.step(attest, "download-set")
+        self.assert_required(download)
+        self.assertEqual(download["uses"], DOWNLOAD_PIN)
+        self.assertEqual([s for s in attest["steps"] if uses(s, DOWNLOAD)], [download])
+        self.assert_order(attest, validate, download)
+        condition = "${{ inputs.kind == 'candidate' && inputs.signing == 'repo' }}"
+        self.assertEqual(validate["env"]["REPO_CANDIDATE"], condition)
+        self.assertEqual(validate["env"]["SET"], SET_OUTPUT)
+        verify, publish = self.job(VERIFY), self.job("publish-repo")
+        provenance = self.step(verify, "provenance")
+        self.assertEqual(provenance["env"]["REPO_CANDIDATE"], condition)
+        self.assertEqual(publish["env"]["BUILD_INPUTS"], "${{ toJSON(inputs) }}")
+        self.assertIn("--keys-dir keys", self.step(publish, "publish")["run"])
+        for env, upstream in ((validate["env"], "build"), (verify["env"], "build"),
+                              (publish["env"], VERIFY)):
+            for field in ("artifact-id", "artifact-digest", "upload-attempt"):
+                self.assertEqual(env[field.upper().replace("-", "_")],
+                                 "${{ needs." + upstream + ".outputs." + field + " }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / "outputs"
+            env = {"GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": "/dev/null",
+                   "GITHUB_RUN_NUMBER": "57", "PKGREL_BASE": "100", "GITHUB_RUN_ATTEMPT": "2"}
+            result = subprocess.run(["bash", "-c", first["run"]], env=env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(output.exists())
+            (root / "bin").mkdir()
+            stub = root / "bin/verify-provenance.sh"
+            stub.write_text('#!/bin/bash\nprintf "%s\\n" "$*"\n')
+            stub.chmod(0o755)
+            env.update(SET="157", ARTIFACT_ID="456", UPLOAD_ATTEMPT="1", ARTIFACT_DIGEST="a" * 64,
+                       SET_DIR=SET_DIR, GITHUB_REPOSITORY="example/arch", GITHUB_RUN_ID="222",
+                       GITHUB_SHA=SHA, REPO_CANDIDATE="true")
+            for repo, attempt in (("true", "1"), ("false", "2")):
+                result = subprocess.run(["bash", "-ec", provenance["run"]], cwd=root,
+                                        env={**env, "REPO_CANDIDATE": repo},
+                                        capture_output=True, text=True, check=True)
+                self.assertIn("--run-attempt " + attempt, result.stdout)
+                self.assertEqual("--exact-attempt" in result.stdout, repo == "true")
+            subprocess.run(["bash", "-ec", self.step(verify, "verified")["run"]],
+                           env=env, check=True)
+            self.assertEqual(output.read_text().splitlines(),
+                             ["artifact-id=456", "artifact-digest=" + "a" * 64, "upload-attempt=1"])
+            for step, status in ((validate, 2), (self.step(verify, "validate-set"), 0),
+                                 (self.step(publish, "validate-set"), 0)):
+                result = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True)
+                self.assertEqual(result.returncode, status, result.stderr)
+
     def test_set_and_artifact_id_are_rejected_before_download(self):
-        for name in (VERIFY, *PUBLISHERS):
+        for name in (ATTEST_JOB, VERIFY, *PUBLISHERS):
             validate = self.step(self.job(name), "validate-set")
+            env = {"SET": "157", "ARTIFACT_ID": "456", "ARTIFACT_DIGEST": "a" * 64,
+                   "UPLOAD_ATTEMPT": "1", "GITHUB_RUN_ATTEMPT": "1", "REPO_CANDIDATE": "true"}
             for number, artifact_id, status in (
                 ("157", "456", 0), ("", "456", 2), ("15a", "456", 2),
                 ("157", "", 2), ("157", "0", 2), ("157", "456,457", 2),
@@ -855,9 +955,18 @@ class PublishWorkflowTest(unittest.TestCase):
             ):
                 with self.subTest(job=name, number=number, artifact_id=artifact_id):
                     result = subprocess.run(["bash", "-c", validate["run"]],
-                                            env={"SET": number, "ARTIFACT_ID": artifact_id},
+                                            env={**env, "SET": number, "ARTIFACT_ID": artifact_id},
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, status, result.stderr)
+            if name != "publish-throwaway":
+                for field, bad in (("UPLOAD_ATTEMPT", ""), ("UPLOAD_ATTEMPT", "0"),
+                                   ("UPLOAD_ATTEMPT", "01"), ("UPLOAD_ATTEMPT", "2x"),
+                                   ("ARTIFACT_DIGEST", ""), ("ARTIFACT_DIGEST", "a" * 63),
+                                   ("ARTIFACT_DIGEST", "g" * 64)):
+                    with self.subTest(job=name, field=field, value=bad):
+                        result = subprocess.run(["bash", "-c", validate["run"]],
+                                                env={**env, field: bad}, capture_output=True)
+                        self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_publish_gates_run_before_key_import(self):
         verify = self.job(VERIFY)
@@ -882,9 +991,11 @@ class PublishWorkflowTest(unittest.TestCase):
         self.assertFalse(continues_on_error(tags), tags)
         self.assertEqual(verify["outputs"], {
             "artifact-id": "${{ steps.verified.outputs.artifact-id }}",
+            "artifact-digest": "${{ steps.verified.outputs.artifact-digest }}",
+            "upload-attempt": "${{ steps.verified.outputs.upload-attempt }}",
         })
-        self.assertIn('printf \'artifact-id=%s\\n\' "$ARTIFACT_ID" >>"$GITHUB_OUTPUT"',
-                      verified["run"])
+        self.assertIn('printf \'artifact-id=%s\\n\' "$ARTIFACT_ID"', verified["run"])
+        self.assertIn('>>"$GITHUB_OUTPUT"', verified["run"])
         self.assertEqual(verify["steps"][-1], verified)
         for step in (provenance, recipe, check_set, verified):
             self.assert_required(step)
@@ -1079,7 +1190,8 @@ SET_NUMBER_STEP = run_step(ATTEST_SCRIPTS[0], "          SET: ${{ needs.build.ou
 SET_DOWNLOAD = f"""\
       - uses: actions/download-artifact@{SHA} # v8.0.2
         with:
-          name: set-${{{{ needs.build.outputs.set }}}}
+          artifact-ids: ${{{{ needs.build.outputs.artifact-id }}}}
+          digest-mismatch: error
           path: set
 """
 ATTEST_GUARD = run_step(ATTEST_SCRIPTS[1])
@@ -1490,11 +1602,21 @@ BUILD_BREAKS = [
     ("a download from another run", "          path: set\n",
      "          path: set\n          run-id: 1\n", {"attestation"}),
     ("the set number unchecked", "          [[ $r =~ ^[0-9]+$ ]]\n", "", {"attestation"}),
-    ("the set's artifact name not the build's output", "set-${{ needs.build.outputs.set }}",
-     "set-157", {"attestation"}),
+    ("the set's artifact ID not the build's output", "${{ needs.build.outputs.artifact-id }}",
+     "157", {"attestation"}),
+    ("the download by name", "artifact-ids: ${{ needs.build.outputs.artifact-id }}",
+     "name: set-${{ needs.build.outputs.set }}", {"attestation"}),
+    ("the digest check only warns", "digest-mismatch: error", "digest-mismatch: warn",
+     {"attestation"}),
     # The artifact, the checkouts and the run's name.
     ("the set kept 30 days", "retention-days: 90", "retention-days: 30", {"artifact"}),
     ("no set artifact", "name: set-157", "name: packages-157", {"artifact"}),
+    ("a second set upload", SET_UPLOAD, SET_UPLOAD * 2, {"artifact"}),
+    ("replace a previous upload", SET_UPLOAD, SET_UPLOAD + "          overwrite: true\n",
+     {"artifact"}),
+    ("delete the first upload to retry", SET_UPLOAD,
+     "      - run: gh api -X DELETE repos/example/arch/actions/artifacts/123\n" + SET_UPLOAD,
+     {"artifact"}),
     ("a checkout keeping its credentials",
      f"      - uses: actions/checkout@{SHA} # v7.0.1\n        with:\n"
      "          persist-credentials: false\n", f"      - uses: actions/checkout@{SHA} # v7.0.1\n",

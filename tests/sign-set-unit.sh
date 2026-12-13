@@ -4,6 +4,9 @@
 set -euo pipefail
 
 work=$1
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+mkdir "$work/keys"
+cp keys/never-sign.fpr "$work/keys/"
 setdir=$work/set
 out=$work/signed
 db=plasma-fusion-full-candidates
@@ -21,7 +24,7 @@ sign() {
   fi
 }
 
-sign 2 throwaway --db plasma-fusion-full --throwaway --keys-dir keys "$setdir" "$out"
+sign 2 throwaway --db plasma-fusion-full --throwaway --keys-dir "$work/keys" "$setdir" "$out"
 test ! -e "$out"
 echo "  OK throwaway refuses the live database"
 
@@ -39,11 +42,11 @@ fi
 test -z "$(ls -A "$work/live-stage")"
 unset UNSET_REPO_TEST_KEY
 sign 2 'live database signing is disabled' --db plasma-fusion-full \
-  --key-env UNSET_REPO_TEST_KEY --keys-dir keys "$repo_set" "$work/live"
+  --key-env UNSET_REPO_TEST_KEY --keys-dir "$work/keys" "$repo_set" "$work/live"
 test ! -e "$work/live"
 echo "  OK repository mode refuses the live database before staging or looking up the key"
 
-sign 0 'trial key fingerprint:' --db "$db" --throwaway --keys-dir keys "$setdir" "$out"
+sign 0 'trial key fingerprint:' --db "$db" --throwaway --keys-dir "$work/keys" "$setdir" "$out"
 test "$(sha256sum <"$setdir/set.json")" = "$(sha256sum <"$out/set.json")"
 GNUPGHOME=$(mktemp -d "$work/keyring.XXXXXX")
 export GNUPGHOME
@@ -66,7 +69,7 @@ bsdtar -xOf "$out/$db.db" "$desc" | grep -Fx '%PGPSIG%' >/dev/null
 echo "  OK trial key, every package and database signature, embedded signature and regular files"
 
 printf x >>"$setdir/kwin-fusion-6.8.4.pf1-157-x86_64.pkg.tar.zst"
-sign 2 sha256 --db "$db" --throwaway --keys-dir keys "$setdir" "$work/changed"
+sign 2 sha256 --db "$db" --throwaway --keys-dir "$work/keys" "$setdir" "$work/changed"
 test ! -e "$work/changed"
 echo "  OK signer independently rechecks digests"
 
@@ -76,8 +79,13 @@ gpg --batch --pinentry-mode loopback --passphrase '' \
   >"$work/gpg" 2>&1
 forbidden=$(gpg --batch --with-colons --list-secret-keys |
   awk -F: '$1 == "fpr" {print $10}')
-mkdir "$work/keys"
-cat keys/never-sign.fpr >"$work/keys/never-sign.fpr"
+export GITHUB_REPOSITORY=archledger/plasma-fusion-full-arch GITHUB_RUN_ID=20000000057
+export GITHUB_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SET=157
+export ARTIFACT_ID=16613560283 UPLOAD_ATTEMPT=1 GITHUB_RUN_ATTEMPT=3
+ARTIFACT_DIGEST=$(printf 'b%.0s' {1..64})
+BUILD_INPUTS=$(cat "$work/inputs.json")
+export ARTIFACT_DIGEST BUILD_INPUTS
+printf '%s\n' "$forbidden" >"$work/keys/FINGERPRINT"
 printf '%s\n' "$forbidden" >>"$work/keys/never-sign.fpr"
 PRIVATE_FIXTURE=$(gpg --batch --armor --export-secret-keys "$forbidden")
 export PRIVATE_FIXTURE
@@ -86,8 +94,29 @@ sign 2 never-sign --db "$db" --key-env PRIVATE_FIXTURE --keys-dir "$work/keys" \
 test ! -e "$work/forbidden"
 echo "  OK a fingerprint in never-sign.fpr cannot sign"
 
-sign 0 '' --db "$db" --key-env PRIVATE_FIXTURE --keys-dir keys "$setdir" "$work/repo"
+repo_args=(--db "$db" --key-env PRIVATE_FIXTURE --keys-dir "$work/keys" "$setdir")
+cp keys/never-sign.fpr "$work/keys/"
+check_refuses_other_repo_key() {
+  printf '%s\n' "$fpr" >"$work/keys/FINGERPRINT"
+  sign 2 FINGERPRINT "${repo_args[@]}" "$work/wrong"
+  test ! -e "$work/wrong"
+  printf '%s\n' "$forbidden" "$fpr" >"$work/keys/FINGERPRINT"
+  sign 2 FINGERPRINT "${repo_args[@]}" "$work/wrong"
+  rm "$work/keys/FINGERPRINT"
+  sign 2 FINGERPRINT "${repo_args[@]}" "$work/wrong"
+  printf '%s\n' "$forbidden" >"$work/keys/FINGERPRINT"
+  echo "  OK check_refuses_other_repo_key: wrong, ambiguous and missing pins"
+}
+check_refuses_other_repo_key
+for invalid in ARTIFACT_ID=0 ARTIFACT_ID=1,2 UPLOAD_ATTEMPT= ARTIFACT_DIGEST=aa \
+  GITHUB_RUN_ID=222 SET=158 GITHUB_SHA=aa BUILD_INPUTS='{}'; do
+  (export "${invalid?}"; sign 2 '' "${repo_args[@]}" "$work/bad-input")
+  test ! -e "$work/bad-input"
+done
+sign 0 '' "${repo_args[@]}" "$work/repo"
 test ! -e "$work/repo/trial-key-157.asc"
 gpg --batch --verify "$work/repo/$db.db.sig" "$work/repo/$db.db" >"$work/gpg" 2>&1
+record=$work/repo/artifact-157.json
+gpg --batch --assert-signer "$forbidden" --verify "$record.sig" "$record" >"$work/gpg" 2>&1
 unset PRIVATE_FIXTURE
 echo "  OK key-env signs with isolated fixture key and exports no trial key"

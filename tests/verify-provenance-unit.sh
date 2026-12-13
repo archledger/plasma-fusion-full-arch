@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -euo pipefail
 work=$1
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+export GH_CONFIG_DIR=$work/gh-config
 setdir=$work/set
 bash tests/make-fixture-set.sh "$setdir"
 mkdir "$work/fake"
@@ -31,6 +33,8 @@ result = data[0]["verificationResult"]
 cert = result["signature"]["certificate"]
 if mode in {"2", "3"}:
     cert["runInvocationURI"] = cert["runInvocationURI"][:-1] + mode
+if os.environ.get("ALL_SECOND") and mode == "good":
+    cert["runInvocationURI"] = cert["runInvocationURI"][:-1] + "2"
 if mode == "other-commit":
     cert["sourceRepositoryDigest"] = "b" * 40
 subject = result["statement"]["subject"][0]
@@ -39,11 +43,13 @@ if mode != "other-digest":
     subject["digest"]["sha256"] = digest
 print(json.dumps(data))
 FAKE
-chmod +x "$work/fake/gh"
+chmod 700 "$work/fake/gh"
 
 verify() {
+  [[ $(command -v gh) == "$work/fake/gh" && -x $work/fake/gh ]] || exit 1
   local status=0 expected=$1 why=$2
-  bash bin/verify-provenance.sh --repo example/arch --run-id 222 --run-attempt 2 \
+  shift 2
+  bash bin/verify-provenance.sh "$@" --repo example/arch --run-id 222 --run-attempt 2 \
     --commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa "$setdir" >"$work/output" 2>&1 \
     || status=$?
   if [ "$status" != "$expected" ] ||
@@ -66,6 +72,10 @@ MODE=other-commit verify 7 'commit'
 MODE=2 verify 0 ''
 MODE=3 verify 7 'attempt'
 echo "  OK missing attestations, run, digest, commit and attempt gates"
+
+MODE=2 verify 7 'attempt' --exact-attempt
+ALL_SECOND=1 verify 0 '' --exact-attempt
+echo "  OK exact attempt requires a matching certificate for every package"
 
 : >"$GH_LOG"
 verify 0 ''

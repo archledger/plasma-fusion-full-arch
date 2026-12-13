@@ -86,6 +86,13 @@ done <<<"$fingerprints"
 primary=$(awk -F: '$1 == "sec" {primary=1} $1 == "fpr" && primary {print $10; primary=0}' \
   <<<"$key_info")
 [[ $primary =~ ^[0-9A-F]{40}$ ]] || die 'expected exactly one signing key'
+if [ "$mode" = repo ]; then
+  pin=$keys/FINGERPRINT
+  if [[ ! -f $pin || -L $pin ]] || [ "$(wc -c <"$pin")" != 41 ] ||
+    ! grep -Fxq "$primary" "$pin"; then
+    die 'repository signing key does not match FINGERPRINT'
+  fi
+fi
 
 stage=$(realpath -- "$stage")
 for package in "$stage"/*.pkg.tar.zst; do
@@ -105,6 +112,11 @@ done
 if [ "$mode" = throwaway ]; then
   gpg --batch --armor --export "$primary" >"$stage/trial-key-$set_number.asc"
   printf '%s\n' "$primary" >"$stage/trial-key-$set_number.fpr"
+else
+  record=$stage/artifact-$set_number.json
+  PYTHONPATH="$root" python -P -m arch_repo.publish artifact-record "$stage" >"$record"
+  gpg --batch --no-armor --local-user "$primary!" --detach-sign -- "$record" \
+    >/dev/null 2>&1 || die 'could not sign the artifact record'
 fi
 mv -T -- "$stage" "$out"
 if [ "$mode" = throwaway ]; then printf 'trial key fingerprint: %s\n' "$primary"; fi
