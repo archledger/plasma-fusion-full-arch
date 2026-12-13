@@ -641,8 +641,6 @@ class DecideTest(unittest.TestCase):
             "a linked package [extra] lacks": with_extra(s, {"wayland": None}),
             "a linked package [extra] has moved past": with_extra(s, {"wayland": "1.27.0"}),
             "live not resolved": replace(s, live_resolution=None),
-            "a held conflict not asked of [extra]": replace(
-                s, extra_versions=without(s.extra_versions, "plasma-nm")),
             "a name live alone needs not asked of [extra]": replace(
                 unshared, extra_versions=without(s.extra_versions, "tesseract")),
             "live's records table missing": replace(
@@ -664,12 +662,16 @@ class DecideTest(unittest.TestCase):
         for what, state in cases.items():
             with self.subTest(what):
                 self.assertNotIn("promote", {a[0] for a in self.decided(state)})
+        # A held conflict [extra] was not asked for leaves only live's move unknown, which rule 2
+        # does not read (R60): incomplete data blocks only its own rule.
+        unknown = replace(s, extra_versions=without(s.extra_versions, "plasma-nm"))
+        self.assertEqual(self.decided(unknown), [promoted(s, 160, *FORK)])
         # Nothing to promote it for: live's sources and fork, live resolving, no stale record.
-        # With live unsatisfied there is a reason (rule 6 acts as well).
+        # With live unsatisfied there is a reason, and rule 6 waits for the promotion (R61).
         same = with_status(base(LIVE), KW, KWIN, ARCH, description="set=160")
         self.assertEqual(self.decided(same), [])
         moved = replace(same, live_resolution=Resolution(False, ["libinput.so=10-64"]))
-        self.assertIn(promoted(same, 160, (KW, KWIN, ARCH)), self.decided(moved))
+        self.assertEqual(self.decided(moved), [promoted(same, 160, (KW, KWIN, ARCH))])
         # So are live records stale in [extra] that 160 records afresh (rule 7a acts as well).
         record = changed_manifest(same.candidates[160], {
             "records.decoration.kdecoration": "6.8.5", "linked.kdecoration": "6.8.5"})
@@ -678,6 +680,19 @@ class DecideTest(unittest.TestCase):
         # Confirmed absence of a package only live needs is data, not a veto; so is its presence.
         for state in (with_extra(unshared, {"tesseract": None}), unshared):
             self.assertEqual(self.decided(state), [promoted(s, 160, *FORK)])
+
+    def test_derived_held_conflict_is_no_reason_to_promote(self):
+        # R60: A2's derived conflicts only classify live's move (rule 5). 160 has live's commits,
+        # fork and tags, and is approved; live resolves as resolve.sh sees it and its records are
+        # current. [extra]'s plasma-nm reaching the bound is then no reason, as in
+        # promote.eligibility, which would refuse the promotion.
+        s = with_extra(with_status(base(LIVE), KW, KWIN, ARCH, description="set=160"),
+                       {"plasma-nm": "6.8.80"})
+        self.assertEqual(self.decided(s), [reported("held-series-6.9")])
+        # resolve.sh reporting live unsatisfied is a reason: 160 is promoted, and rule 5 waits
+        # for it (R61).
+        bound = replace(s, live_resolution=Resolution(False, ["plasma-desktop<6.8.80"]))
+        self.assertEqual(self.decided(bound), [promoted(bound, 160, (KW, KWIN, ARCH))])
 
     def test_decide_and_promote_derive_one_approval(self):
         # Rule 1's evidence comes from Task 10's own functions (promote.required, verified), so
@@ -812,7 +827,59 @@ class DecideTest(unittest.TestCase):
             with self.subTest(what):
                 self.assertEqual(self.decided(state), relink)
 
+    def test_no_relink_across_a_plasma_series(self):
+        # R62: no Build from a fork of another series than [extra]'s Plasma (X.Y of kwin-fusion's
+        # pkgver against X.Y of plasma-workspace). [extra] has moved to Plasma 6.9, past the
+        # libplasma 6.8.4 that 160 (fork 6.8.4.pf2) links: rule 5's report only.
+        f = base(FORK_UPDATE)
+        series = replace(with_extra(f, {"plasma-workspace": "6.9.0", "libplasma": "6.9.0"}),
+                         live_resolution=Resolution(False, ["libplasma<6.8.80"]))
+        held = reported("held-series-6.9")
+        self.assertEqual(self.decided(series), [held])
+        relink = [built(candidate_request(f.candidates[160])), reported("relink-160"), held]
+        for version in ("6.8.5", "6.8.5-2", "1:6.8.5"):
+            with self.subTest(version):
+                self.assertEqual(self.decided(with_extra(series, {"plasma-workspace": version})),
+                                 relink)
+        self.assertEqual(self.decided(with_extra(series, {"plasma-workspace": None})), [held])
+        # A fork of the new series relinks against it, and not against the old.
+        c = retagged(f.candidates[160], K2, "v6.9.0-pf1")
+        new = with_tag(with_candidate(series, c, current=True), KW, "v6.9.0-pf1", K2)
+        self.assertEqual(self.decided(new),
+                         [built(candidate_request(c)), reported("relink-160"), held])
+        self.assertEqual(self.decided(with_extra(new, {"plasma-workspace": "6.8.5"})), [held])
+
     # --- Rules 4 to 6 ---
+
+    def test_promotion_holds_back_the_series_report(self):
+        # R61: rule 5 acts only when nothing is promoted in the same decision.
+        s = replace(base(FORK_UPDATE),
+                    live_resolution=Resolution(False, ["plasma-desktop<6.8.80"]))
+        self.assertEqual(self.decided(s), [promoted(s, 160, *FORK)])
+        unapproved = with_status(s, KW, K2, ARCH, description="set=161")
+        self.assertEqual(self.decided(unapproved), [reported("held-series-6.9")])
+
+    def test_promotion_holds_back_an_other_move_build(self):
+        # R61: rule 6 acts only when nothing is promoted in the same decision.
+        s = replace(base(FORK_UPDATE), live_resolution=Resolution(False, ["libinput.so=10-64"]))
+        self.assertEqual(self.decided(s), [promoted(s, 160, *FORK)])
+        unapproved = with_status(s, KW, K2, ARCH, description="set=161")
+        self.assertEqual(self.decided(unapproved),
+                         [built(candidate_request(s.live)), reported("other-move")])
+
+    def test_no_live_build_across_a_plasma_series(self):
+        # R62 for rules 4 and 6: probes read apart can show a Qt or other move while [extra]'s
+        # Plasma is already another series than live's fork. Neither builds then.
+        s = no_candidates(base(LIVE))
+        other = replace(s, live_resolution=Resolution(False, ["libinput.so=10-64"]))
+        for what, state, acted in (
+                ("qt", qt_move(s), [built(rebuild_request(s.live))]),
+                ("other", other, [built(candidate_request(s.live)), reported("other-move")])):
+            with self.subTest(what):
+                self.assertEqual(self.decided(state), acted)
+                for version in ("6.9.0", "6.7.5", None):
+                    self.assertEqual(
+                        self.decided(with_extra(state, {"plasma-workspace": version})), [])
 
     def test_qt_move_rebuilds_live_without_lane(self):
         s = qt_move(no_candidates(base(LIVE)))

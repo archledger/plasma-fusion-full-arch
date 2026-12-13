@@ -24,14 +24,17 @@ decide() applies Task 11's rules in order. Rules 1 to 6 are here so far:
    the functions promote.sh uses, so the proposal and promote.sh's check cannot differ. A set
    that could otherwise be promoted, but has a needed status 90 days old or older, is reported
    (approval-expired-<set>).
-2. Promotion: one approved set that passes what promote.sh checks again (eligibility, A1), and
-   without live only the owner's first selection.
+2. Promotion: one approved set that passes what promote.sh checks again (eligibility), and
+   without live only the owner's first selection. Live unsatisfied is a reason only as
+   resolve.sh reports it (R60).
 2a. A set that can still be promoted and links what [extra] has moved past is rebuilt against
    [extra] (relink-<set>), unless a set of the same request covers it.
-3. to 6. Live resolving does nothing. Else, with A2's held conflicts derived from [extra]'s
-   versions: a Qt move rebuilds live's tags without a lane (rebuild-tag when a tag does not
-   verify, record-refreshed-by-qt-rebuild for records it refreshes), a series move is held
+3. to 6. Live resolving does nothing, and neither does a move while a set is promoted in the
+   same decision (R61). Else, with A2's held conflicts derived from [extra]'s versions: a Qt move
+   rebuilds live's tags without a lane (rebuild-tag when a tag does not verify,
+   record-refreshed-by-qt-rebuild for records it refreshes), a series move is held
    (held-series-<a.b>), and any other move builds live's sources for the lane (other-move).
+No rule builds from a fork of another series than [extra]'s Plasma (R62, _in_extra_series).
 """
 
 import re
@@ -245,19 +248,34 @@ def decide(state: WatchState) -> list[Action]:
     nothing in STATE (vercmp and lib/rules.sh only compute)."""
     sets = _usable(state)
     verdicts = {c.set: _approval(state, c) for c in sets}
-    unsatisfied = _live_unsatisfied(state)
     actions: list[Action] = _expired(state, sets, verdicts)
-    promote = _promotion(state, sets, verdicts, unsatisfied)
+    promote = _promotion(state, sets, verdicts)
     if promote is not None:
         actions.append(promote)
-    actions += _relinks(state, sets, verdicts, unsatisfied)
-    actions += _live_moves(state, unsatisfied, promoted=promote is not None)
+    actions += _relinks(state, sets, verdicts)
+    actions += _live_moves(state, promoted=promote is not None)
     return actions
 
 
 # --- What every rule reads ---
 
 _SERIES_MAX = re.compile(r"([0-9]+)\.([0-9]+)\.80")
+_SERIES = re.compile(r"([0-9]+)\.([0-9]+)(?:\.|$)")
+
+
+def _series(version: str) -> tuple[int, int] | None:
+    """X.Y of a version, its epoch and pkgrel dropped: 6.8.4.pf2 and 1:6.8.4-2 give (6, 8)."""
+    m = _SERIES.match(upstream(version).split(":")[-1])
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def _in_extra_series(state: WatchState, fork: str) -> bool:
+    """R62: whether a Build from a fork at kwin-fusion pkgver FORK may be requested: its series,
+    X.Y of FORK, is [extra]'s Plasma series, X.Y of plasma-workspace. Not when [extra] has no
+    plasma-workspace or either is no X.Y version. Every rule that builds asks this."""
+    workspace = state.extra_versions.get("plasma-workspace")
+    return (workspace is not None and _series(fork) is not None
+            and _series(fork) == _series(workspace))
 
 
 @dataclass(frozen=True)
@@ -311,11 +329,12 @@ def _candidate_request(sources: Sources) -> BuildRequest:
 
 
 def _live_unsatisfied(state: WatchState) -> list[str] | None:
-    """What live lacks in [extra] (A1, A2): resolve.sh's unsatisfied dependencies, then
-    NAME>=E:MAX for each of live's held conflicts whose [extra] version reaches it (MAX is
-    pins.bounds[1], E: only for a member in pins.epoch; pacman's print mode cannot see
-    conflicts). None without live or its resolution, or when [extra] was not asked for a held
-    member: then live's move is unknown."""
+    """What live lacks in [extra], for classifying its move (rules 3 to 6; A1, A2): resolve.sh's
+    unsatisfied dependencies, then NAME>=E:MAX for each of live's held conflicts whose [extra]
+    version reaches it (MAX is pins.bounds[1], E: only for a member in pins.epoch; pacman's print
+    mode cannot see conflicts). Rule 2 reads resolve.sh's list alone (R60). None without live or
+    its resolution, or when [extra] was not asked for a held member: then live's move is
+    unknown."""
     live, resolution = state.live, state.live_resolution
     if live is None or resolution is None:
         return None
@@ -400,13 +419,14 @@ def _expired(state: WatchState, sets: list[Manifest],
 
 # --- Rule 2: promote ---
 
-def _eligible(state: WatchState, c: Manifest, unsatisfied: list[str] | None) -> bool:
+def _eligible(state: WatchState, c: Manifest) -> bool:
     """Rule 2 for C, apart from approval and the owner's first selection, as promote.sh checks
     it again: not a Plasma beta, its artifact there, resolving from its own database, its
     records table, an [extra] version for every name asked for it, no link gap, plasma-workspace
     at least its Plasma, no stale record. With live also: live's resolution, live's table and a
     result for each of live's names (None is data), no fork downgrade, above live, and a reason:
-    a fork update, other source commits, live unsatisfied (A1) or stale live records."""
+    a fork update, other source commits, live unsatisfied as resolve.sh reports it, or stale
+    live records. A2's derived held conflicts are no reason (R60), as in promote.eligibility."""
     live, versions = state.live, state.extra_versions
     if c.target == "kde-unstable" or state.artifact_ok.get(c.set) is not True:
         return False
@@ -424,17 +444,18 @@ def _eligible(state: WatchState, c: Manifest, unsatisfied: list[str] | None) -> 
     if live is None:
         return True
     live_rows = state.records_table.get(live.sources.recipes.commit)
-    if (unsatisfied is None or live_rows is None
+    resolution = state.live_resolution
+    if (resolution is None or live_rows is None
             or any(name not in versions for name in names(live, live_rows))):
         return False
     if not _not_older_fork(c, live) or c.set <= live.set:
         return False
-    return (_fork_order(c, live) > 0 or not same_sources(c, live) or bool(unsatisfied)
-            or bool(stale_records(live, live_rows, versions)))
+    return (_fork_order(c, live) > 0 or not same_sources(c, live)
+            or bool(resolution.unsatisfied) or bool(stale_records(live, live_rows, versions)))
 
 
-def _promotion(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdict],
-               unsatisfied: list[str] | None) -> Promote | None:
+def _promotion(state: WatchState, sets: list[Manifest],
+               verdicts: dict[int, _Verdict]) -> Promote | None:
     """Rule 2: one approved, eligible set, and without live only the owner's first selection.
     Of several, the newest fork (vercmp), then the highest set number."""
     best = None
@@ -442,7 +463,7 @@ def _promotion(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Ver
         evidence = verdicts[c.set].approval
         if evidence is None or (state.live is None and state.first_promote != c.set):
             continue
-        if not _eligible(state, c, unsatisfied):
+        if not _eligible(state, c):
             continue
         if best is None or vercmp(pkgver(c, "kwin-fusion"), pkgver(best[0], "kwin-fusion")) >= 0:
             best = (c, evidence)
@@ -451,23 +472,24 @@ def _promotion(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Ver
 
 # --- Rule 2a: what a candidate links and [extra] ---
 
-def _relinks(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdict],
-             unsatisfied: list[str] | None) -> list[Action]:
+def _relinks(state: WatchState, sets: list[Manifest],
+             verdicts: dict[int, _Verdict]) -> list[Action]:
     """For each set that can still be promoted (rule 2's limits, and current in its database or
     approved) and links what [extra] has moved past: a candidate of its three commits and both
     tags against [extra], and its report. Only a set S of the same request suppresses both: S
     current or approved, and eligible under rule 2 (not first selection) with no link gap. A set
-    only behind [extra] waits."""
+    only behind [extra] waits, and so does one whose fork is of another series than [extra]'s
+    Plasma (R62)."""
     out: list[Action] = []
     for c in sets:
         if not (_promotable(state, c)
                 and (_current(state, c) or verdicts[c.set].approval is not None)):
             continue
         past = link_gaps(c, state.extra_versions).past
-        if not past or any(
+        if not past or not _in_extra_series(state, pkgver(c, "kwin-fusion")) or any(
                 s.sources == c.sources
                 and (_current(state, s) or verdicts[s.set].approval is not None)
-                and _eligible(state, s, unsatisfied) for s in sets):
+                and _eligible(state, s) for s in sets):
             continue
         request = _candidate_request(c.sources)
         lines = [f"- {name}: set {c.set} links {built}, [extra] has {available}"
@@ -483,25 +505,26 @@ def _relinks(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdi
 
 # --- Rules 3 to 6: live in [extra] ---
 
-def _live_moves(state: WatchState, unsatisfied: list[str] | None,
-                promoted: bool) -> list[Action]:
-    """Rules 3 to 6. Live resolving (no unsatisfied dependency and no held conflict reached) or
-    an unknown move does nothing. Else by versions.classify: a Qt move rebuilds live's tags when
-    nothing is promoted (rule 4), a series move is held and reported (rule 5), any other move
-    builds live's sources as a candidate for the lane (rule 6). Rule 4's report on a rebuild's
-    refreshed records is checked on every run."""
+def _live_moves(state: WatchState, promoted: bool) -> list[Action]:
+    """Rules 3 to 6. Live resolving (no unsatisfied dependency and no held conflict reached), an
+    unknown move, or a promotion in the same decision (rule 4, R61) leaves live's move alone.
+    Else by versions.classify: a series move is held and reported (rule 5). A Qt move rebuilds
+    live's tags (rule 4) and any other move builds live's sources as a candidate for the lane
+    (rule 6), when live's fork is of [extra]'s Plasma series (R62). Rule 4's report on a
+    rebuild's refreshed records is checked on every run."""
     live = state.live
     if live is None:
         return []
     out: list[Action] = []
-    if unsatisfied:
+    unsatisfied = _live_unsatisfied(state)
+    if unsatisfied and not promoted:
         move = classify(unsatisfied, live.pins)
-        if move == "qt":
-            if not promoted:
-                out += _qt_rebuild(state)
-        elif move == "series":
+        builds = _in_extra_series(state, pkgver(live, "kwin-fusion"))
+        if move == "series":
             out.append(_held_series(live, unsatisfied))
-        else:
+        elif move == "qt" and builds:
+            out += _qt_rebuild(state)
+        elif move == "other" and builds:
             request = _candidate_request(live.sources)
             out += [Build(request), Report(
                 "other-move", f"Arch moved what live set {live.set} depends on",
