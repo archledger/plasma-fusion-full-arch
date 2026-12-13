@@ -11,7 +11,8 @@ it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Ac
 signs and publishes them from this repository.
 
 Status: two throwaway sets passed installation and upgrade trials. The repository-key candidate
-still needs its own trial. Live publication is disabled.
+still needs its own trial. Live publication is implemented but has never run: the first live set
+waits for the owner's approval of its promotion.
 
 ## Why a separate repository
 
@@ -283,8 +284,8 @@ On success, the publisher downloads the same immutable artifact ID from the same
 `repo-signing` environment restricts both publishers to `main`. `sign-set.sh` checks the package
 digests again and signs the packages and database files in a temporary keyring. A trial key
 can sign only a candidate; its public key is published with the set, and its fingerprint
-appears in the signing log and job summary. Rebuilds stop after verification, and the signer
-refuses the live database in either signing mode until live publication is wired up.
+appears in the signing log and job summary. A rebuild goes on to live, through the checks under
+"Signing the live database".
 
 Each repository-key candidate also leaves `artifact-<R>.json` and its detached `.sig` beside
 the snapshots. The record binds the repository, set, run, upload attempt, workflow commit and
@@ -295,6 +296,76 @@ cannot replace missing assets with newly signed bytes. The publisher checks the
 uploaded packages, signatures, records and snapshots before replacing the database aliases,
 then checks those aliases before advancing `current`. It verifies the entire upload before
 pruning. A throwaway set cannot be promoted by adding a record later.
+
+## Signing the live database
+
+Only the repository key signs the live database, `plasma-fusion-full`, and only for two kinds of
+set: a Qt rebuild of the live set's own signed sources, and a candidate whose promotion has
+recorded its approval. A trial key, a throwaway set and a candidate without an approval are
+refused before any key is read.
+
+```sh
+bin/sign-set.sh --db plasma-fusion-full --key-env VAR --keys-dir DIR \
+  (--live-baseline LIVE | --first) SETDIR OUTDIR
+```
+
+OUTDIR then holds exactly what `publish-live.sh` publishes, and no artifact record. LIVE holds
+the current live set's `set.json`, `plasma-fusion-full.db` and `.db.sig`. `--first` says that no
+live set exists; only a promotion may use it.
+
+**What sign-set.sh verifies itself** (`arch_repo/livegate.py`), from local bytes, before it
+imports the key. The key's variable is already out of the environment of every program it starts.
+
+- LIVE holds exactly those three files. The database signature is one good signature by the key
+  `FINGERPRINT` pins, and `plasma-fusion-full-arch.asc` must be that key. The database lists
+  exactly the manifest's files, digests, names and versions, and each dependency on a Qt module
+  is the exact pin at the manifest's `built_against` version.
+- A rebuild: this run's request binds the set (`BUILD_INPUTS`, `SET`, `GITHUB_REPOSITORY` and
+  `GITHUB_RUN_ID`). `live_set` is LIVE's set number, and the set number is higher. The three
+  sources, both tags, the fork's and Plasma Fusion's `pkgver` and the Plasma series equal live's.
+  `expect` names exactly live's Qt modules, the rebuilt packages pin exactly `expect`, and at
+  least one pin moved.
+- A promotion: a repository-key candidate with both tags and a recorded approval. Each status is
+  `full-profile/arch` or `full-profile/fedora` on one of the set's commits, and none is listed
+  twice. Each Arch status describes `set=<N>`, and one is on the fork commit. N is higher than
+  LIVE's set. This is a necessary condition, not the approval check.
+
+**What its caller must have verified**, under `arch-repo-publish`, immediately before: that LIVE
+is the current live release, read again from GitHub (for `--first`, that none exists), the
+owner's signed tags, and Arch's `[extra]`. A promotion's caller also verifies the signed artifact
+binding, provenance and freshly read approval statuses. sign-set.sh has neither GitHub nor root,
+so it cannot.
+
+### The rebuild path
+
+`publish-repo` holds `arch-repo-publish` from its first step through `publish-live.sh`, so no
+other publication changes live in between. A rebuild has passed `verify-set` (provenance,
+`check-set.sh` and both owner tags), and the job downloads the same artifact ID. Then:
+
+1. `bin/check-rebuild.sh`, the step right before signing, has the token and not the key. It
+   refuses to start beside `ARCH_REPO_SIGNING_KEY`, and no program it starts but gh gets a
+   credential. It runs as root for the probes and checks:
+   - The newest published `live-<P>` is GitHub's latest release, and P is `live_set`.
+   - Its `set.json` and signed database pass the checks above. No live release, or an unreadable
+     or inconsistent one, refuses.
+   - The rebuild's relation to live, as above.
+   - Both owner tags on live's commits (`bin/verify-tag.py`).
+   - Live resolved against `[extra]` (`bin/resolve.sh`) fails, and only on its own exact Qt pins:
+     `classify` says `qt`, and every unsatisfied dependency is a pin the signed database carries.
+     A Qt pin of one of Arch's own packages does not count. `[extra]` has every live Qt module
+     (`bin/arch-versions.sh`), each unsatisfied pin has moved upstream, and `expect` is exactly
+     `[extra]`'s Qt.
+   - The complete rebuilt set resolves on `[extra]`.
+   - Last, it reads live again, requires the same release and bytes, and writes LIVE.
+
+   A probe error refuses. A record that the rebuild refreshes on the way is allowed, but it is
+   never the reason for a rebuild.
+2. `sign-set.sh --live-baseline` verifies LIVE again and signs.
+3. `publish-live.sh` publishes `live-<R>`. The step summary says what its exit code means. Exit
+   6 or 13 means live may have changed, so neither is reported as a refusal.
+
+Neither the dispatch nor `verify-set`'s success decides whether a rebuild reaches live. A live
+set that changed after `verify-set` ran is refused here, before the key is read.
 
 ## Asking Arch
 
@@ -412,7 +483,10 @@ The probes' tests (`tests/resolve-unit.sh`, `tests/arch-versions-unit.sh`) need 
 They build small pacman repositories with `repo-add` and serve them from `file://` URLs. They
 run the container's real pacman as root, as the container does by default.
 `tests/publish-live-unit.sh` runs the live publisher against a fake `gh` that keeps releases in
-a directory and a fake `curl`, with disposable keys and the real gpg.
+a directory and a fake `curl`, with disposable keys and the real gpg. `tests/sign-set-unit.sh`
+runs the live gate the same way, as root, with a fake `gh`, a fake `bin/verify-tag.py` and tiny
+`[extra]` mirrors. A `gpg` and a `python` first on `PATH` record any key import and any process
+that saw the key's variable.
 
 Every commit is signed and carries exactly one trailer, its author's `Signed-off-by`
 (`git commit -s`).

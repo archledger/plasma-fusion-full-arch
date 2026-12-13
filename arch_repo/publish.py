@@ -313,8 +313,11 @@ def write_record(args) -> int:
 
 
 def prepare_sign(args) -> int:
+    """A candidate for its candidates database. The live database is prepared only by
+    arch_repo.livegate, which sign-set.sh runs with the live baseline (R24)."""
     if args.db == DB_LIVE:
-        raise ValueError("live database signing is disabled until live publication is enabled")
+        raise ValueError("the live database is signed only through the live gate "
+                         "(sign-set.sh --live-baseline or --first)")
     entries = files(args.setdir)
     data = regular(args.setdir / "set.json").read_bytes()
     manifest = load(data.decode())

@@ -1,6 +1,25 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
 # SPDX-License-Identifier: GPL-2.0-or-later
+#
+# sign-set.sh --db DB (--throwaway | --key-env VAR) --keys-dir DIR [--live-baseline LIVE | --first]
+#   SETDIR OUTDIR
+#
+# Signs a verified set's packages and its database DB into the new directory OUTDIR, in a
+# temporary keyring. Every check runs before the key is read: the key's variable leaves the
+# environment first, and only then is it imported, once all of them have passed.
+#
+# - A candidate for its candidates database, with a trial key (--throwaway) or the repository key
+#   (--key-env VAR, the armored private key in VAR): arch_repo/publish.py prepare-sign. The
+#   repository key also writes the signed artifact record artifact-<R>.json.
+# - The live database, plasma-fusion-full (R24), with the repository key only, for a checked Qt
+#   rebuild of live's own signed sources or a promoted candidate: arch_repo/livegate.py
+#   prepare-sign, with --live-baseline LIVE (the current live set, as bin/check-rebuild.sh or
+#   promote.sh verified and wrote it) or --first (no live set exists; a promotion only).
+#   livegate.py says what this script verifies again and what its caller must have verified.
+#   OUTDIR then holds exactly what bin/publish-live.sh publishes, and no artifact record.
+#
+# The signing key must be the one keys-dir's FINGERPRINT pins, and no key in never-sign.fpr.
 set -euo pipefail
 set +x
 
@@ -9,31 +28,50 @@ die() {
   exit 2
 }
 
-db='' mode='' key_var='' keys=''
+db='' mode='' key_var='' keys='' baseline='' first=''
 while [ $# -gt 0 ]; do
   case $1 in
-    --db|--key-env|--keys-dir)
+    --db | --key-env | --keys-dir | --live-baseline)
       [ $# -ge 2 ] || die "missing argument for $1"
       case $1 in
         --db) db=$2 ;;
         --keys-dir) keys=$2 ;;
+        --live-baseline)
+          [ -z "$baseline$first" ] || die "choose one live baseline"
+          baseline=$2
+          [ -n "$baseline" ] || die "--live-baseline needs a directory"
+          ;;
         --key-env)
           [ -z "$mode" ] || die "choose one signing mode"
-          mode=repo key_var=$2 ;;
+          mode=repo key_var=$2
+          ;;
       esac
-      shift 2 ;;
+      shift 2
+      ;;
+    --first)
+      [ -z "$baseline$first" ] || die "choose one live baseline"
+      first=1
+      shift
+      ;;
     --throwaway)
       [ -z "$mode" ] || die "choose one signing mode"
       mode=throwaway
-      shift ;;
+      shift
+      ;;
     *) break ;;
   esac
 done
 [ $# = 2 ] && [ -n "$db" ] && [ -n "$mode" ] && [ -n "$keys" ] ||
-  die 'usage: --db DB (--throwaway | --key-env VAR) --keys-dir DIR SETDIR OUTDIR'
+  die 'usage: --db DB (--throwaway | --key-env VAR) --keys-dir DIR' \
+    '[--live-baseline LIVE | --first] SETDIR OUTDIR'
 [[ $db =~ ^[a-z0-9][a-z0-9-]*$ ]] || die 'invalid database name'
-if [ "$mode" = throwaway ] && [ "$db" = plasma-fusion-full ]; then
-  die 'a throwaway key cannot sign the live database'
+live_db=plasma-fusion-full
+if [ "$db" = "$live_db" ]; then
+  [ "$mode" = repo ] || die 'a throwaway key cannot sign the live database'
+  [ -n "$baseline$first" ] ||
+    die 'the live database needs --live-baseline (the verified current live set) or --first'
+elif [ -n "$baseline$first" ]; then
+  die '--live-baseline and --first are only for the live database'
 fi
 if [ "$mode" = repo ]; then
   [[ $key_var =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die 'invalid key environment variable'
@@ -60,9 +98,17 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
-set_number=$(PYTHONPATH="$root" python -P -m arch_repo.publish \
-  prepare-sign "$db" "$mode" "$1" "$stage") || exit 2
+if [ "$db" = "$live_db" ]; then
+  live=(--keys-dir "$keys")
+  if [ -n "$first" ]; then live+=(--first); else live+=(--baseline "$baseline"); fi
+  set_number=$(PYTHONPATH="$root" python -P -m arch_repo.livegate \
+    prepare-sign "${live[@]}" "$1" "$stage") || exit 2
+else
+  set_number=$(PYTHONPATH="$root" python -P -m arch_repo.publish \
+    prepare-sign "$db" "$mode" "$1" "$stage") || exit 2
+fi
 
+# Every check has passed: only now is the key generated or read.
 gnupg=$(mktemp -d)
 export GNUPGHOME=$gnupg
 if [ "$mode" = throwaway ]; then
@@ -112,7 +158,8 @@ done
 if [ "$mode" = throwaway ]; then
   gpg --batch --armor --export "$primary" >"$stage/trial-key-$set_number.asc"
   printf '%s\n' "$primary" >"$stage/trial-key-$set_number.fpr"
-else
+elif [ "$db" != "$live_db" ]; then
+  # The record binds a candidate's upload; a live set is published by publish-live.sh instead.
   record=$stage/artifact-$set_number.json
   PYTHONPATH="$root" python -P -m arch_repo.publish artifact-record "$stage" >"$record"
   gpg --batch --no-armor --local-user "$primary!" --detach-sign -- "$record" \

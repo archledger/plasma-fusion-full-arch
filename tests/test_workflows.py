@@ -9,9 +9,11 @@ its kind (KINDS) that it did not examine, so it cannot pass vacuously once that 
 CheckSelfTest feeds the checks synthetic workflows to show that each one catches what it is for.
 """
 
+import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -776,6 +778,123 @@ class WorkflowTest(unittest.TestCase):
                                         "types"}, set(), file)
 
 
+# Running a job's steps as GitHub runs them, for the rebuild path's ordering test.
+KIND_CONDITION = re.compile(r"\$\{\{ inputs\.kind == '(candidate|rebuild)' \}\}")
+REPOSITORY = "archledger/plasma-fusion-full-arch"
+RUNS = f"https://github.com/{REPOSITORY}/actions/runs"
+# The live database's name for a rebuild, a candidates database's for a candidate.
+DB_EXPRESSION = ("${{ (inputs.kind == 'rebuild' && 'plasma-fusion-full') || "
+                 "(inputs.target == 'kde-unstable' && 'plasma-fusion-full-beta') || "
+                 "'plasma-fusion-full-candidates' }}")
+
+
+def substitute(text: str, values: dict[str, str]) -> str:
+    """TEXT with each ${{ … }} replaced by its value in VALUES, keyed by its normalised text."""
+    def value(m: re.Match) -> str:
+        expression = normalised(m.group(1))
+        if expression not in values:
+            raise AssertionError(f"the test has no value for ${{{{ {expression} }}}}")
+        return values[expression]
+    return EXPRESSION.sub(value, text)
+
+
+def run_job(job: dict, kind: str, root: Path, values: dict[str, str], env: dict[str, str],
+            actions: dict) -> tuple[list[str], subprocess.CompletedProcess | None]:
+    """JOB's steps for a dispatch of KIND, in order, until one fails, as GitHub runs them.
+
+    A step's if: is absent or selects a kind; any other condition fails the test. A uses: step
+    runs ACTIONS[action](step); the step installing the Arch tools is taken as done. A run: step
+    runs in ROOT with bash -eo pipefail, its environment the job's, then ENV (the test's paths
+    and tools), then the step's. Returns the ids of the steps that ran and the failed run's
+    result, or None.
+    """
+    ran = []
+    job_env = {k: substitute(str(v), values) for k, v in (job.get("env") or {}).items()}
+    for step in job["steps"]:
+        if "if" in step:
+            m = KIND_CONDITION.fullmatch(normalised(str(step["if"])))
+            if m is None:
+                raise AssertionError(f"the test cannot evaluate if: {step['if']!r}")
+            if m[1] != kind:
+                continue
+        ran.append(step.get("id") or step.get("name") or step.get("uses"))
+        if "uses" in step:
+            actions[str(step["uses"]).split("@", 1)[0]](step)
+            continue
+        if script(step).lstrip().startswith("pacman -Syu "):
+            continue
+        step_env = {k: substitute(str(v), values) for k, v in (step.get("env") or {}).items()}
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+             substitute(str(step["run"]), values)],
+            cwd=root, env={**job_env, **env, **step_env}, capture_output=True, text=True)
+        if result.returncode:
+            return ran, result
+    return ran, None
+
+
+def rebuild_fixture(tmp: Path) -> tuple[Path, dict]:
+    """Set 160, a rebuild of live set 157's sources against Qt 6.12.2, and its request."""
+    manifest = json.loads((ROOT / "tests/fixtures/set-157.json").read_text())
+    manifest.update(kind="rebuild", target="extra", built_from="tag", run_url=f"{RUNS}/20000000060")
+    modules = sorted(manifest["pins"]["qt_modules"])
+    for name in modules:
+        manifest["built_against"][name] = "6.12.2"
+    (tmp / "manifest.json").write_text(json.dumps(manifest))
+    subprocess.run(["bash", "tests/make-fixture-set.sh", str(tmp / "set"), "160", "repo"],
+                   cwd=ROOT, env={**os.environ, "FIXTURE_JSON": str(tmp / "manifest.json")},
+                   check=True, capture_output=True)
+    sources = manifest["sources"]
+    inputs = dict(kind="rebuild", target="extra", signing="repo",
+                  kwin_tag=sources["kwin"]["tag"], kwin_commit=sources["kwin"]["commit"],
+                  pf_tag=sources["plasma_fusion"]["tag"],
+                  pf_commit=sources["plasma_fusion"]["commit"],
+                  recipes_commit=sources["recipes"]["commit"],
+                  expect=" ".join(f"{name}=6.12.2" for name in modules), live_set="157")
+    return tmp / "set", inputs
+
+
+# A fake gh with GitHub's live releases: live-157 and live-158, the latest, or (LIVE=157) only
+# live-157 without assets. It logs each call and refuses to run beside any credential but its
+# token, the signing key among them.
+FAKE_GH = """\
+#!/usr/bin/env python3
+import json, os, re, sys
+args = sys.argv[1:]
+with open(os.environ["GH_LOG"], "a") as log:
+    print(" ".join(args), file=log)
+if [n for n in os.environ if n != "GH_TOKEN" and re.search("TOKEN|SECRET|KEY", n)]:
+    sys.exit("fake gh: credentials in the environment")
+api = "repos/archledger/plasma-fusion-full-arch/releases"
+numbers = [157] if os.environ.get("LIVE") == "157" else [157, 158]
+releases = [dict(id=1000 + n, tag_name=f"live-{n}", draft=False, prerelease=False)
+            for n in numbers]
+if args == ["api", api + "?per_page=100", "--paginate", "--slurp"]:
+    print(json.dumps([releases]))
+elif args == ["api", api + "/latest"]:
+    print(json.dumps(releases[-1]))
+elif args == ["api", f"{api}/{releases[-1]['id']}/assets?per_page=100", "--paginate", "--slurp"]:
+    print(json.dumps([[]]))
+else:
+    sys.exit(f"unexpected fake gh arguments: {args!r}")
+"""
+# A gpg first on PATH that records every key import before running the real one.
+FAKE_GPG = """\
+#!/bin/bash
+for arg; do [[ $arg != --import ]] || echo "gpg $*" >>"$IMPORTS"; done
+exec /usr/bin/gpg "$@"
+"""
+# Stand-ins for the scripts the publish job runs, recording their arguments and which of the
+# signing key and the token they saw; check-rebuild.sh writes the baseline it would.
+STUB = """\
+#!/bin/bash
+{ printf '%s' "${0##*/}"
+  printf ' %s' "$@"
+  printf ' key=%s token=%s\\n' "${ARCH_REPO_SIGNING_KEY:+yes}" "${GH_TOKEN:+yes}"; } >>"$CALLS"
+if [ "${0##*/}" = check-rebuild.sh ]; then mkdir "${*: -1}"; fi
+"""
+
+
 class PublishWorkflowTest(unittest.TestCase):
     def setUp(self):
         self.workflows = load_workflows()
@@ -1007,19 +1126,19 @@ cat "{ROOT}/tests/fixtures/PKGBUILD-0.9.1-full"
             self.assert_order(job, self.step(job, "download-set"), sign, publish)
             self.assertIn("bin/sign-set.sh", sign["run"])
             self.assertIn("bin/publish-candidates.sh", publish["run"])
+            self.assert_required(sign)
             if name == "publish-repo":
-                refuse = self.step(job, "refuse-rebuild")
-                self.assert_order(job, self.step(job, "download-set"), refuse, sign, publish)
-                self.assertEqual(normalised(refuse["if"]), "${{ inputs.kind == 'rebuild' }}")
-                self.assertFalse(continues_on_error(refuse))
-                result = subprocess.run(["bash", "-c", refuse["run"]], capture_output=True)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn(b"Task 10", result.stderr)
-                for step in (sign, publish):
-                    self.assertEqual(normalised(step["if"]), "${{ inputs.kind == 'candidate' }}")
+                # A rebuild is checked against live under the lock, signed for the live database
+                # and published as the latest live release; a candidate as before.
+                check, live = self.step(job, "rebuild-check"), self.step(job, "publish-live")
+                self.assertNotIn("refuse-rebuild", [s.get("id") for s in job["steps"]])
+                self.assert_order(job, self.step(job, "download-set"), check, sign, publish, live)
+                for step, kind in ((check, "rebuild"), (publish, "candidate"), (live, "rebuild")):
+                    self.assertEqual(normalised(step["if"]), "${{ inputs.kind == '" + kind + "' }}")
                     self.assertFalse(continues_on_error(step), step)
+                self.assertIn("bin/check-rebuild.sh", check["run"])
+                self.assertIn("bin/publish-live.sh", live["run"])
             else:
-                self.assert_required(sign)
                 self.assert_required(publish)
 
     def test_rebuild_tag_commands_validate_both_and_keep_failure_output_out_of_the_log(self):
@@ -1073,6 +1192,9 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
             token_steps = {"provenance", "recipe"} if name == VERIFY else {
                 "publish" if writer else "report-failure",
             }
+            if name == "publish-repo":
+                # The live check reads the releases; publish-live.sh writes one.
+                token_steps |= {"rebuild-check", "publish-live"}
             token_used = [s for s in job["steps"] if "github.token" in str(s)]
             self.assertEqual({s.get("id") for s in token_used}, token_steps)
             self.assertTrue(all(s["env"].get("GH_TOKEN") == JOB_TOKEN for s in token_used))
@@ -1131,6 +1253,125 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                     result = subprocess.run(["bash", "-c", commits["run"]], cwd=ROOT, env=env,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, status, result.stderr)
+
+    def test_rebuild_rechecks_live_before_signing(self):
+        publish = self.job("publish-repo")
+        # Serialization: one job holds arch-repo-publish from the live check through
+        # publish-live.sh. No other job checks live, signs it or publishes it, so verify-set's
+        # earlier, unserialized view decides nothing.
+        self.assertEqual(publish.get("concurrency"), PUBLISH_CONCURRENCY)
+        self.assertEqual(normalised(publish["env"]["DB"]), DB_EXPRESSION)
+        check, sign, live = (self.step(publish, s) for s in ("rebuild-check", "sign",
+                                                             "publish-live"))
+        for wf, name, job in jobs(self.workflows):
+            if (wf.name, name) != (BUILD_WORKFLOW, "publish-repo"):
+                text = "\n".join(script(s) for s in job.get("steps") or [])
+                for word in ("check-rebuild.sh", "--live-baseline", "publish-live.sh"):
+                    self.assertNotIn(word, text, f"{wf.name}: {name}")
+        # Ordering: the check is the step right before signing; only the signing step sees
+        # the key, and the check reads GitHub with the token.
+        steps = publish["steps"]
+        self.assertEqual(steps.index(sign), steps.index(check) + 1)
+        self.assert_order(publish, self.step(publish, "download-set"), check, sign, live)
+        self.assertEqual(secret_names(check), set())
+        self.assertEqual(secret_names(sign), {SIGNING_SECRET})
+        self.assertEqual(check["env"], {"GH_TOKEN": JOB_TOKEN})
+        self.assertIn('"$LIVE_BASELINE"', check["run"])
+        self.assertEqual(publish["env"]["LIVE_BASELINE"], "/tmp/arch-repo-live-baseline")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            fixture, inputs = rebuild_fixture(tmp)
+            values = {
+                "needs.build.outputs.set": "160",
+                "needs.verify-set.outputs.artifact-id": "456",
+                "needs.verify-set.outputs.artifact-digest": "a" * 64,
+                "needs.verify-set.outputs.upload-attempt": "1",
+                "toJSON(inputs)": json.dumps(inputs),
+                "secrets.ARCH_REPO_SIGNING_KEY": "not a real key",
+                "github.token": "test-token",
+            }
+            fake = tmp / "fake"
+            fake.mkdir()
+            for name, text in (("gh", FAKE_GH), ("gpg", FAKE_GPG)):
+                (fake / name).write_text(text)
+                (fake / name).chmod(0o755)
+            path = f"{fake}:{os.environ['PATH']}"
+            self.assertEqual(shutil.which("gh", path=path), str(fake / "gh"))
+            env = {"PATH": path, "PYTHONDONTWRITEBYTECODE": "1", "GITHUB_REPOSITORY": REPOSITORY,
+                   "GITHUB_RUN_ID": "20000000060", "GITHUB_SERVER_URL": "https://github.com",
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GH_LOG": str(tmp / "gh.log"),
+                   "IMPORTS": str(tmp / "imports"), "CALLS": str(tmp / "calls"),
+                   "SET_DIR": str(tmp / "set-dir"), "SIGNED_DIR": str(tmp / "signed"),
+                   "LIVE_BASELINE": str(tmp / "baseline")}
+
+            def download(step):
+                self.assertEqual(step["with"]["artifact-ids"],
+                                 "${{ needs.verify-set.outputs.artifact-id }}")
+                shutil.copytree(fixture, env["SET_DIR"])
+
+            actions = {"actions/checkout": lambda step: None,
+                       "actions/download-artifact": download}
+
+            def run(kind, root, live=None):
+                for name in ("set-dir", "signed", "baseline", "gh.log", "imports", "calls"):
+                    target = tmp / name
+                    shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
+                values["inputs.kind"] = kind
+                values[DB_EXPRESSION[4:-3]] = ("plasma-fusion-full" if kind == "rebuild"
+                                               else "plasma-fusion-full-candidates")
+                extra = {"LIVE": live} if live else {}
+                return run_job(publish, kind, root, values, {**env, **extra}, actions)
+
+            # The order, with stand-ins: the check (token, no key), then signing (key, no
+            # token) with the check's baseline, then publish-live (token, no key).
+            stubs = tmp / "stubs"
+            (stubs / "bin").mkdir(parents=True)
+            for name in ("check-rebuild.sh", "sign-set.sh", "publish-live.sh",
+                         "publish-candidates.sh"):
+                (stubs / "bin" / name).write_text(STUB)
+                (stubs / "bin" / name).chmod(0o755)
+            ran, failed = run("rebuild", stubs)
+            self.assertIsNone(failed, failed and failed.stderr)
+            self.assertEqual(ran[-3:], ["rebuild-check", "sign", "publish-live"])
+            self.assertEqual([line.split(" ", 1)[0] for line in
+                              (tmp / "calls").read_text().splitlines()],
+                             ["check-rebuild.sh", "sign-set.sh", "publish-live.sh"])
+            check_call, sign_call, live_call = (tmp / "calls").read_text().splitlines()
+            self.assertTrue(check_call.endswith(f" {tmp / 'set-dir'} {tmp / 'baseline'} "
+                                                "key= token=yes"), check_call)
+            self.assertEqual(sign_call, "sign-set.sh --db plasma-fusion-full --key-env "
+                             "ARCH_REPO_SIGNING_KEY --keys-dir keys --live-baseline "
+                             f"{tmp / 'baseline'} {tmp / 'set-dir'} {tmp / 'signed'} "
+                             "key=yes token=")
+            self.assertEqual(live_call, f"publish-live.sh --repo {REPOSITORY} --keys-dir keys "
+                             f"{tmp / 'signed'} key= token=yes")
+
+            # Live changed after verify-set passed: live-158 is now the latest release, and the
+            # request rebuilds 157. The real check refuses it under the lock, so the signing
+            # step never runs and no key is imported. So does an unreadable live baseline.
+            for live, why in ((None, "live is set 158"), ("157", "set.json is missing")):
+                with self.subTest(live=live):
+                    ran, failed = run("rebuild", ROOT, live)
+                    self.assertIsNotNone(failed)
+                    self.assertEqual(ran[-1], "rebuild-check")
+                    self.assertEqual(failed.returncode, 2, failed.stderr)
+                    self.assertIn(why, failed.stderr)
+                    self.assertNotIn("sign", ran)
+                    self.assertFalse((tmp / "imports").exists())
+                    self.assertFalse((tmp / "baseline").exists())
+                    self.assertIn("releases?per_page=100", (tmp / "gh.log").read_text())
+                    self.assertNotIn("assets/", (tmp / "gh.log").read_text())
+
+            # A candidate skips the live check and publish-live, and signs its own database.
+            ran, failed = run("candidate", stubs)
+            self.assertIsNone(failed, failed and failed.stderr)
+            self.assertEqual(ran[-2:], ["sign", "publish"])
+            self.assertEqual([line.split(" ", 3)[:3] for line in
+                              (tmp / "calls").read_text().splitlines()],
+                             [["sign-set.sh", "--db", "plasma-fusion-full-candidates"],
+                              ["publish-candidates.sh", "--repo", REPOSITORY]])
+            self.assertNotIn("--live-baseline", (tmp / "calls").read_text())
 
     def test_report_uses_issues_write_only_after_a_build_workflow_failure(self):
         report = self.job("report")
