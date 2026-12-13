@@ -115,6 +115,8 @@ if args[:1] == ["api"]:
         assert not rest, args
         if status := os.getenv("LATEST_STATUS"):
             fail(f"gh: simulated failure (HTTP {status})")
+        if os.getenv("LATEST_FAIL") == "after-edit" and (state / "edited").exists():
+            fail("gh: Bad Gateway (HTTP 502)")
         if latest_id() is None:
             fail("gh: Not Found (HTTP 404)")
         print(json.dumps(next(r for r in releases() if r["id"] == latest_id())))
@@ -299,6 +301,62 @@ else:
         print(release["body"], end="")
 PY
 
+cat >"$work/inject.py" <<'PY'
+"""inject.py MODE ARG...: run publish-live's main() with one failure injected (R37)."""
+import errno
+import subprocess
+import sys
+import tempfile
+
+from arch_repo import live
+
+mode, *argv = sys.argv[1:]
+sys.argv = ["publish-live", *argv]
+run, starts = subprocess.run, []
+
+
+def injected(*args, **kwargs):
+    raise RuntimeError("injected")
+
+
+def curl_cannot_start(command, *args, **kwargs):
+    # curl cannot start: missing, not executable, fork failure or a subprocess error.
+    if command[0] != "curl" or (mode == "curl-flaky" and len(starts) >= 2):
+        return run(command, *args, **kwargs)
+    starts.append(command)
+    if mode in ("curl-missing", "curl-flaky"):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", "curl")
+    if mode == "curl-not-executable":
+        raise PermissionError(errno.EACCES, "Permission denied", "curl")
+    if mode == "curl-fork":
+        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+    raise subprocess.SubprocessError("injected: curl did not start")
+
+
+class FailingCleanup(tempfile.TemporaryDirectory):
+    def __exit__(self, kind, *rest):
+        super().__exit__(kind, *rest)
+        if kind is None:
+            raise OSError("injected cleanup failure")
+
+
+if mode.startswith("curl-"):
+    subprocess.run = curl_cannot_start
+elif mode == "verify":
+    live.verify_latest = injected
+elif mode == "resume":
+    live.check_assets = injected
+elif mode == "prune":
+    live.prune = injected
+elif mode == "cleanup":
+    live.TemporaryDirectory = FailingCleanup
+else:
+    sys.exit(f"unknown mode {mode}")
+status = live.main()
+print(f"curl start attempts: {len(starts)}", file=sys.stderr)
+sys.exit(status)
+PY
+
 query() { python "$work/query.py" "$@"; }
 seed() { python "$work/seed.py" "$@"; }
 set_latest() { printf '%s' "$(query id "$1")" >"$GH_STATE/latest"; }
@@ -388,6 +446,21 @@ run_publish() {
   fi
 }
 
+# run_injected EXPECTED WHY MODE OUTDIR: publish OUTDIR with inject.py's failure MODE.
+run_injected() {
+  check_fakes
+  local expected=$1 why=$2 mode=$3 out=$4 status=0
+  : >"$GH_LOG"
+  : >"$CURL_LOG"
+  PYTHONPATH="$PWD" python -P "$work/inject.py" "$mode" --repo example/arch --keys-dir "$keys" \
+    "$out" >"$work/output" 2>&1 || status=$?
+  if [ "$status" != "$expected" ] || ! grep -Fq -- "$why" "$work/output"; then
+    cat "$work/output" >&2
+    echo "$mode: expected exit $expected with \"$why\"; got exit $status" >&2
+    exit 1
+  fi
+}
+
 no_mutations() {
   if grep -Eq '^(release |curl )' "$GH_LOG"; then
     cat "$GH_LOG" >&2
@@ -405,7 +478,10 @@ no_gh() {
 }
 
 save_state() { rm -rf "$work/saved-$1" && cp -a "$GH_STATE" "$work/saved-$1"; }
-restore_state() { rm -rf "$GH_STATE" && cp -a "$work/saved-$1" "$GH_STATE"; }
+# The fake's "edited" marker means an edit in the current run (LIST_FAIL, LATEST_FAIL).
+restore_state() {
+  rm -rf "$GH_STATE" && cp -a "$work/saved-$1" "$GH_STATE" && rm -f "$GH_STATE/edited"
+}
 reset_state() { rm -rf "$GH_STATE" && mkdir "$GH_STATE"; }
 
 # carried SET: the packages and signatures a newer live release carries from SET.
@@ -758,17 +834,17 @@ check_refuses_inconsistent_baseline() {
   local status
   for status in 500 403; do
     reset_state
-    LATEST_STATUS=$status run_publish 2 '' "$s157" --first
+    LATEST_STATUS=$status run_publish 2 'publish-live: gh api failed' "$s157" --first
     no_mutations
     test "$(query tags)" = ''
   done
   restore_state 157
-  LIST_FAIL=always run_publish 2 '' "$s158"
+  LIST_FAIL=always run_publish 2 'publish-live: gh api failed' "$s158"
   no_mutations
   test "$(query latest)" = live-157
   # An unreadable listing is not an empty one.
   reset_state
-  LIST_FAIL=always run_publish 2 '' "$s157" --first
+  LIST_FAIL=always run_publish 2 'publish-live: gh api failed' "$s157" --first
   no_mutations
   test "$(query tags)" = ''
   restore_state 157
@@ -841,6 +917,9 @@ PY
   grep -Fq 'not the newest live release' "$work/output"
   test "$(query latest)" = live-113
   if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
+  # A rerun cannot resume past the newer release; the next publication prunes.
+  run_publish 2 'set 113 is not newer than live set 114' "$s113"
+  no_mutations
   rm -rf "$s112" "$s113"
   echo "  OK check_prunes_to_ten: newest ten by set number; never candidates, drafts or others"
 }
@@ -863,6 +942,12 @@ check_verifies_latest_after_publish() {
   EDIT_NOT_LATEST=1 run_publish 6 "live-158 is not GitHub's latest release" "$s158"
   test "$(query draft live-158)" = false
   test "$(query latest)" = live-157
+  test ! -s "$CURL_LOG"
+  # Published, but GitHub's latest release cannot be read: say so, not that it is another one.
+  restore_state 157
+  LATEST_FAIL=after-edit run_publish 6 "GitHub's latest release could not be read" "$s158"
+  if grep -Fq "is not GitHub's latest release" "$work/output"; then exit 1; fi
+  test "$(query draft live-158)" = false
   test ! -s "$CURL_LOG"
   restore_state 157
   PUBLISH_LIVE_INTERVAL=ten run_publish 2 'PUBLISH_LIVE_INTERVAL' "$s158"
@@ -958,6 +1043,47 @@ check_keeps_secrets_from_children() {
   echo "  OK check_keeps_secrets_from_children: no signing key or other credential in gh or curl"
 }
 
+# R37: once live-R may be published, an unexpected failure exits 6 until the latest check has
+# passed and 13 after it; exit 2 stays "no published release changed".
+check_maps_failures_by_stage() {
+  local mode unverified='publish-live: live-158 may be published but is not verified'
+  local verified='publish-live: published and verified: live-158'
+  for mode in curl-missing curl-not-executable curl-fork curl-subprocess; do
+    restore_state 157
+    run_injected 6 'did not serve set 158 in 5 tries' "$mode" "$s158"
+    grep -Fqx 'curl start attempts: 5' "$work/output"
+    test ! -s "$CURL_LOG"
+    test "$(query draft live-158)" = false
+    test "$(query latest)" = live-158
+    if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
+  done
+  # A try that cannot start counts as one failed try; the next may pass.
+  restore_state 157
+  run_injected 0 'Published live-158' curl-flaky "$s158"
+  grep -Fqx 'curl start attempts: 2' "$work/output"
+  test "$(wc -l <"$CURL_LOG")" = 1
+  restore_state 157
+  run_injected 6 "$unverified: RuntimeError: injected" verify "$s158"
+  test "$(query draft live-158)" = false
+  # On the resume path live-R is already published.
+  restore_state published-158
+  run_injected 6 "$unverified: RuntimeError: injected" resume "$s158"
+  if grep -Eq '^(release |curl )' "$GH_LOG"; then exit 1; fi
+  restore_state 157
+  run_injected 13 "$verified; RuntimeError: injected" prune "$s158"
+  test "$(query latest)" = live-158
+  restore_state 157
+  run_injected 13 "$verified; injected cleanup failure" cleanup "$s158"
+  test "$(query latest)" = live-158
+  # The same unexpected failure while live-158 is still a draft is exit 2.
+  restore_state 157
+  run_injected 2 'publish-live: RuntimeError: injected' resume "$s158"
+  test "$(query draft live-158)" = true
+  test "$(query latest)" = live-157
+  if grep -Eq '^(release (upload|edit|delete)|curl )' "$GH_LOG"; then exit 1; fi
+  echo "  OK check_maps_failures_by_stage: 6 until the latest check passes, 13 after, 2 before"
+}
+
 check_documents_exit_codes() {
   local code
   bash bin/publish-live.sh --help >"$work/help"
@@ -978,4 +1104,5 @@ check_prunes_to_ten
 check_verifies_latest_after_publish
 check_resumes_after_publication
 check_keeps_secrets_from_children
+check_maps_failures_by_stage
 check_documents_exit_codes

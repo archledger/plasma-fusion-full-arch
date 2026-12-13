@@ -51,8 +51,10 @@ exit status:
       remain, and a rerun with the same OUTDIR resumes it
   5   the draft live-<R> differs from the signed set; it stays a draft
   6   live-<R> may be published, but GitHub's latest release or
-      releases/latest/download/set.json is not this set; nothing is rolled back or pruned
-  13  published and verified, but pruning failed; a rerun with the same OUTDIR resumes it
+      releases/latest/download/set.json was not confirmed to be this set, or a step before
+      that check failed; nothing is rolled back or pruned
+  13  published and verified, but a later step (pruning) failed; a rerun with the same
+      OUTDIR resumes it
 """
 
 
@@ -64,8 +66,18 @@ class LatestUnverified(ValueError):
     """live-R may be published, but GitHub's latest or its download is not this set: exit 6."""
 
 
-class AfterPublication(ValueError):
-    """Something failed after a verified publication: exit 13."""
+class Refused(ValueError):
+    """A refusal at any stage that changed no published release: exit 2."""
+
+
+class Progress:
+    """How far publication got, which sets the exit status of any other failure: 2 while no
+    published release can have changed, 6 once live-R may be published (after the edit, or on
+    the resume path) until the latest checks pass, and 13 after they have."""
+
+    def __init__(self):
+        self.tag = "live-<R>"
+        self.status = 2
 
 
 class Verifier:
@@ -365,19 +377,23 @@ def verify_latest(repo: str, number: int, data: bytes, interval: int) -> None:
     for attempt in range(TRIES):
         if attempt:
             time.sleep(interval)
-        result = subprocess.run(["curl", "-q", "-fsSL", "--proto", "=https", "--max-time", "60",
-                                 "--", url], capture_output=True, env=env)
+        try:
+            result = subprocess.run(["curl", "-q", "-fsSL", "--proto", "=https", "--max-time",
+                                     "60", "--", url], capture_output=True, env=env)
+        except (OSError, subprocess.SubprocessError):
+            continue  # curl did not start (missing, not executable, no fork): a failed try
         if result.returncode == 0 and result.stdout == data:
             return
     raise LatestUnverified(f"live-{number} is published, but {url} did not serve set {number} "
                            f"in {TRIES} tries; no automatic rollback, nothing was pruned")
 
 
-def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> None:
-    """Publish the checked draft as latest, then require GitHub's latest release to be it."""
-    unknown = False
+def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> bool:
+    """Publish the checked draft as latest. A failed edit that left a draft raises (exit 2).
+    Returns whether the release's state is unknown after a failed edit."""
     try:
         gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest")
+        return False
     except ValueError:
         try:
             state = decode(gh("api", f"{releases}/{draft_id}"))
@@ -386,18 +402,25 @@ def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> None:
         if isinstance(state, dict) and state.get("draft") is True:
             raise ValueError(f"gh release edit failed; {tag} is still a draft. "
                              "Rerun to resume") from None
-        unknown = not (isinstance(state, dict) and state.get("draft") is False)
         print(f"gh release edit failed; checking whether {tag} is published and latest",
               file=sys.stderr)
+        return not (isinstance(state, dict) and state.get("draft") is False)
+
+
+def confirm_latest(releases: str, tag: str, release_id: int, unknown: bool) -> None:
+    """GitHub's latest release must be the one just published."""
+    edit = (f"gh release edit failed and {tag}'s state cannot be read; it may be published. "
+            if unknown else f"{tag} is published, but ")
     try:
         latest = gh("api", f"{releases}/latest", allow=404)
         latest = decode(latest) if latest is not None else None
     except ValueError:
-        latest = None
-    if not (isinstance(latest, dict) and latest.get("id") == draft_id):
+        raise LatestUnverified(f"{edit}GitHub's latest release could not be read. Check "
+                               "releases/latest; no automatic rollback, nothing was pruned"
+                               ) from None
+    if not (isinstance(latest, dict) and latest.get("id") == release_id):
         if unknown:
-            raise LatestUnverified(f"gh release edit failed and {tag}'s state cannot be read; it "
-                                   "may be published. Check releases/latest before rerunning")
+            raise LatestUnverified(f"{edit}Check releases/latest before rerunning")
         raise LatestUnverified(f"{tag} is not GitHub's latest release after publishing; "
                                "no automatic rollback, nothing was pruned")
 
@@ -433,7 +456,7 @@ def prune(repo: str, releases: str, number: int) -> None:
                          "prunes again")
 
 
-def publish(args) -> None:
+def publish(args, progress: Progress) -> None:
     with TemporaryDirectory(prefix="publish-live-") as scratch:
         scratch = Path(scratch)
         home = scratch / "gnupg"
@@ -443,6 +466,7 @@ def publish(args) -> None:
         interval = retry_interval()
         number = manifest.set
         tag, title = f"live-{number}", TITLE.format(number)
+        progress.tag = tag
         releases = f"repos/{args.repo}/releases"
 
         listing = release_list(releases)
@@ -451,9 +475,11 @@ def publish(args) -> None:
         draft = None
         if not resume:
             draft = find_draft(listing, tag, title)
-        elif any(r["draft"] and (r["tag_name"] == tag or r.get("name") == title)
-                 for r in listing):
-            raise ValueError(f"a draft also claims {tag}; a maintainer must remove it")
+        else:
+            progress.status = 6  # live-R is published; only Refused still means exit 2
+            if any(r["draft"] and (r["tag_name"] == tag or r.get("name") == title)
+                   for r in listing):
+                raise Refused(f"a draft also claims {tag}; a maintainer must remove it")
         carried = []
         if previous is not None:
             (scratch / "previous").mkdir()
@@ -471,8 +497,8 @@ def publish(args) -> None:
             try:
                 check_assets(tag, asset_list(releases, live[number]["id"]), expected, releases)
             except DraftMismatch as error:
-                raise ValueError(f"{tag} is published but differs from the signed set: "
-                                 f"{error}") from None
+                raise Refused(f"{tag} is published but differs from the signed set: "
+                              f"{error}") from None
             print(f"{tag} is already published as the latest release with exactly these "
                   "assets; checking the download again")
         else:
@@ -493,13 +519,13 @@ def publish(args) -> None:
             if missing:
                 gh("release", "upload", tag, "--repo", args.repo, *missing)
             check_assets(label, asset_list(releases, draft_id), expected, releases)
-            publish_draft(args.repo, releases, tag, draft_id)
+            unknown = publish_draft(args.repo, releases, tag, draft_id)
+            progress.status = 6  # from here live-R may be published
+            confirm_latest(releases, tag, draft_id, unknown)
         verify_latest(args.repo, number, data, interval)
+        progress.status = 13  # published and verified, even if cleanup fails
     print(f"Published {tag}; releases/latest/download serves set {number}")
-    try:
-        prune(args.repo, releases, number)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        raise AfterPublication(f"published and verified: {tag}; {error}") from None
+    prune(args.repo, releases, number)
 
 
 def scrub_environment() -> None:
@@ -523,20 +549,27 @@ def main() -> int:
     parser.add_argument("outdir", type=Path, help="sign-set.sh --db plasma-fusion-full output")
     args = parser.parse_args()
     scrub_environment()
+    progress = Progress()
     try:
         if not REPO.fullmatch(args.repo):
             raise ValueError("expected a repository as OWNER/NAME")
-        publish(args)
+        publish(args, progress)
         return 0
     except DraftMismatch as error:
         reason, status = str(error), 5
     except LatestUnverified as error:
         reason, status = str(error), 6
-    except AfterPublication as error:
-        reason, status = str(error), 13
-    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError,
-            subprocess.SubprocessError) as error:
+    except Refused as error:
         reason, status = str(error), 2
+    except Exception as error:  # Any other failure: how far publication got decides.
+        reason, status = str(error), progress.status
+        if not isinstance(error, (OSError, ValueError, KeyError, TypeError, tarfile.TarError,
+                                  subprocess.SubprocessError)):
+            reason = f"{type(error).__name__}: {reason}"
+        if status == 6:
+            reason = f"{progress.tag} may be published but is not verified: {reason}"
+        elif status == 13:
+            reason = f"published and verified: {progress.tag}; {reason}"
     # Our own text only: no GitHub response reaches the log.
     print(f"{parser.prog}: {' '.join(reason.splitlines())}", file=sys.stderr)
     return status

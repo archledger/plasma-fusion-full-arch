@@ -6,7 +6,7 @@
 # release live-<R>, GitHub's latest. Exit status (--help explains each): 0 published and
 # verified; 2 refused or stopped before any published release changed; 5 the draft differs and
 # stays a draft; 6 live-<R> may be published, but latest is not verified; 13 published and
-# verified, but pruning failed.
+# verified, but a later step such as pruning failed.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

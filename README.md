@@ -115,7 +115,8 @@ be that release. GitHub never makes a draft or a prerelease latest, so the `cand
 prerelease cannot become latest.
 
 It then downloads `releases/latest/download/set.json` with curl, up to 5 times 10 seconds apart,
-and compares it with the published `set.json`. Finally it keeps the newest 10 live releases by
+and compares it with the published `set.json`. A try in which curl cannot start (missing, not
+executable, no process) counts as a failed try. Finally it keeps the newest 10 live releases by
 set number and deletes older ones with `gh release delete live-<N> --cleanup-tag --yes`. It never
 deletes `candidates`, drafts or other names. It also keeps a live release whose tag a draft
 shares, because gh looks a tag up among drafts and published releases alike.
@@ -131,10 +132,15 @@ Exit codes (also in `bin/publish-live.sh --help`):
 - 2: refused, or stopped before any published release changed. A draft `live-<R>` may remain;
   a rerun with the same output resumes it.
 - 5: the draft's names or bytes differ from the expected list. It stays a draft.
-- 6: `live-<R>` may be published, but GitHub's latest release or the download is not this set.
-  Nothing is rolled back or pruned.
-- 13: published and verified, but pruning failed. The message starts with `published and
-  verified:`.
+- 6: `live-<R>` may be published, but GitHub's latest release or the download was not confirmed
+  to be this set, or another step failed before that check passed. Nothing is rolled back or
+  pruned.
+- 13: published and verified, but a later step, such as pruning, failed. The message starts
+  with `published and verified:`.
+
+Which of 2, 6 and 13 an unexpected failure gets depends only on how far publication got: 2
+until `gh release edit` has published the draft, 6 from then (or as soon as a rerun finds
+`live-<R>` already published) until the latest and download checks pass, and 13 after them.
 
 Tests shorten the wait with `PUBLISH_LIVE_INTERVAL` (whole seconds); the workflow does not set
 it.
@@ -150,13 +156,16 @@ it.
   asset, another title, another target or the prerelease flag is never reused. Inspect it,
   delete it (`gh release delete live-<R>`; a draft has no tag yet) and rerun. Two drafts that
   could be `live-<R>` stop the publisher until a maintainer removes one.
-- Exit 6: `live-<R>` may be published, but GitHub's latest release is another one, or the
-  download did not return its `set.json` (a slow CDN, say). Nothing is rolled back or pruned.
+- Exit 6: `live-<R>` may be published, but GitHub's latest release is another one or could not
+  be read, or the download did not return its `set.json` (a slow CDN, say). Nothing is rolled
+  back or pruned.
   Check `gh api repos/OWNER/NAME/releases/latest` and the download again. If the release itself
   is wrong, the owner decides on a rollback, for example `gh release edit live-<P> --latest`;
   `live-<P>` still holds P's database and packages.
 - Exit 13: published and verified, but listing or deleting old releases failed, or a newer live
   release appeared. If gh deleted a release but not its tag, the tag stays for a maintainer.
+  When a newer live release `live-<N>` caused it, a rerun cannot resume `live-<R>`: it exits 2
+  with "set R is not newer than live set N". The next publication prunes instead.
 - After exit 6 or 13, rerun with the same signed output (and `--first` for the first set).
   When `live-<R>` is published, GitHub's latest release, and every asset read back by its ID
   equals the expected list, the publisher repeats the download check and pruning. A published
