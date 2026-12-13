@@ -26,9 +26,11 @@ decide() applies Task 11's rules in order. Rules 1 to 6 are here so far:
    (approval-expired-<set>).
 2. Promotion: one approved set that passes what promote.sh checks again (eligibility), and
    without live only the owner's first selection. Live unsatisfied is a reason only as
-   resolve.sh reports it (R60).
+   resolve.sh reports it (R60). A set promote.sh refused is not proposed again while its report
+   promote-refused-<set> is open (R65; the promote job opens it, rule 10 resolves it).
 2a. A set that can still be promoted and links what [extra] has moved past is rebuilt against
-   [extra] (relink-<set>), unless a set of the same request covers it.
+   [extra] (relink-<set>), unless a set of the same request covers it, needing no reason to
+   promote (R64).
 3. to 6. Live resolving does nothing, and neither does a move while a set is promoted in the
    same decision (R61). Else, with A2's held conflicts derived from [extra]'s versions: a Qt move
    rebuilds live's tags without a lane (rebuild-tag when a tag does not verify,
@@ -419,14 +421,21 @@ def _expired(state: WatchState, sets: list[Manifest],
 
 # --- Rule 2: promote ---
 
-def _eligible(state: WatchState, c: Manifest) -> bool:
+def promote_refused(number: int) -> str:
+    """The key of the report the promote job opens when promote.sh refuses set NUMBER, and rule
+    10 resolves: promote-refused-<set>. While it is open, rule 2 leaves the set out (R65)."""
+    return f"promote-refused-{number}"
+
+
+def _eligible(state: WatchState, c: Manifest, reason: bool = True) -> bool:
     """Rule 2 for C, apart from approval and the owner's first selection, as promote.sh checks
     it again: not a Plasma beta, its artifact there, resolving from its own database, its
     records table, an [extra] version for every name asked for it, no link gap, plasma-workspace
-    at least its Plasma, no stale record. With live also: live's resolution, live's table and a
-    result for each of live's names (None is data), no fork downgrade, above live, and a reason:
-    a fork update, other source commits, live unsatisfied as resolve.sh reports it, or stale
-    live records. A2's derived held conflicts are no reason (R60), as in promote.eligibility."""
+    at least its Plasma, no stale record, and with live no fork downgrade and above live. With
+    REASON and live also: live's resolution, live's table and a result for each of live's names
+    (None is data), and a reason: a fork update, other source commits, live unsatisfied as
+    resolve.sh reports it, or stale live records. A2's derived held conflicts are no reason
+    (R60), as in promote.eligibility. Rule 2a's suppression asks without REASON (R64)."""
     live, versions = state.live, state.extra_versions
     if c.target == "kde-unstable" or state.artifact_ok.get(c.set) is not True:
         return False
@@ -443,12 +452,14 @@ def _eligible(state: WatchState, c: Manifest) -> bool:
         return False
     if live is None:
         return True
+    if not _not_older_fork(c, live) or c.set <= live.set:
+        return False
+    if not reason:
+        return True
     live_rows = state.records_table.get(live.sources.recipes.commit)
     resolution = state.live_resolution
     if (resolution is None or live_rows is None
             or any(name not in versions for name in names(live, live_rows))):
-        return False
-    if not _not_older_fork(c, live) or c.set <= live.set:
         return False
     return (_fork_order(c, live) > 0 or not same_sources(c, live)
             or bool(resolution.unsatisfied) or bool(stale_records(live, live_rows, versions)))
@@ -457,13 +468,14 @@ def _eligible(state: WatchState, c: Manifest) -> bool:
 def _promotion(state: WatchState, sets: list[Manifest],
                verdicts: dict[int, _Verdict]) -> Promote | None:
     """Rule 2: one approved, eligible set, and without live only the owner's first selection.
-    Of several, the newest fork (vercmp), then the highest set number."""
+    A set whose promote-refused-<set> report is open is left out (R65). Of several, the newest
+    fork (vercmp), then the highest set number."""
     best = None
     for c in sets:
         evidence = verdicts[c.set].approval
         if evidence is None or (state.live is None and state.first_promote != c.set):
             continue
-        if not _eligible(state, c):
+        if promote_refused(c.set) in state.open_reports or not _eligible(state, c):
             continue
         if best is None or vercmp(pkgver(c, "kwin-fusion"), pkgver(best[0], "kwin-fusion")) >= 0:
             best = (c, evidence)
@@ -477,9 +489,10 @@ def _relinks(state: WatchState, sets: list[Manifest],
     """For each set that can still be promoted (rule 2's limits, and current in its database or
     approved) and links what [extra] has moved past: a candidate of its three commits and both
     tags against [extra], and its report. Only a set S of the same request suppresses both: S
-    current or approved, and eligible under rule 2 (not first selection) with no link gap. A set
-    only behind [extra] waits, and so does one whose fork is of another series than [extra]'s
-    Plasma (R62)."""
+    current or approved, and passing rule 2's checks (not first selection) with no link gap, but
+    needing no reason to promote (R64): a relink of live's own sources has none, and must still
+    cover its request. A set only behind [extra] waits, and so does one whose fork is of another
+    series than [extra]'s Plasma (R62)."""
     out: list[Action] = []
     for c in sets:
         if not (_promotable(state, c)
@@ -489,7 +502,7 @@ def _relinks(state: WatchState, sets: list[Manifest],
         if not past or not _in_extra_series(state, pkgver(c, "kwin-fusion")) or any(
                 s.sources == c.sources
                 and (_current(state, s) or verdicts[s.set].approval is not None)
-                and _eligible(state, s) for s in sets):
+                and _eligible(state, s, reason=False) for s in sets):
             continue
         request = _candidate_request(c.sources)
         lines = [f"- {name}: set {c.set} links {built}, [extra] has {available}"

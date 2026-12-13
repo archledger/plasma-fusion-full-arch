@@ -610,6 +610,33 @@ class DecideTest(unittest.TestCase):
         tie = with_tag(with_candidate(s, retagged(pf3, K3, "v6.8.4-pf2")), KW, "v6.8.4-pf2", K3)
         self.assertEqual(self.decided(tie), [promoted(tie, 160, *FORK)])
 
+    def test_refused_promotion_is_not_proposed_again(self):
+        # R65: an open promote-refused-<set> report, which the promote job opens when promote.sh
+        # refuses that set, keeps rule 2 from proposing it again. Nothing is promoted then, so
+        # rules 4 to 6 act (R61), and another eligible set may be promoted.
+        s = qt_move(base(LIVE))
+        c = against_qt(s.candidates[160], "6.12.2")
+        s = with_status(with_candidate(s, c, current=True), KW, KWIN, ARCH, description="set=160")
+        self.assertEqual(self.decided(s), [promoted(s, 160, (KW, KWIN, ARCH))])
+        refused = replace(s, open_reports={"promote-refused-160"})
+        self.assertEqual(self.decided(refused), [built(rebuild_request(s.live))])
+        # Only that set's key counts.
+        for other in ("promote-refused-161", "promote-refused-16", "promote-refused160"):
+            with self.subTest(other):
+                self.assertEqual(self.decided(replace(s, open_reports={other})),
+                                 [promoted(s, 160, (KW, KWIN, ARCH))])
+
+    def test_refused_promotion_leaves_another_set_to_promote(self):
+        # R65: of two approved fork updates rule 2 takes the newer fork (158, pf3); with its
+        # promotion refused, the other (160, pf2) is promoted.
+        s = base(FORK_UPDATE)
+        pf3 = retagged(renumbered(s.candidates[160], 158), K3, "v6.8.4-pf3")
+        s = with_tag(with_candidate(s, pf3), KW, "v6.8.4-pf3", K3)
+        s = with_status(with_status(s, KW, K3, ARCH, description="set=158"), KW, K3, FED)
+        self.assertEqual(self.decided(s), [promoted(s, 158, (KW, K3, ARCH), (KW, K3, FED))])
+        refused = replace(s, open_reports={"promote-refused-158"})
+        self.assertEqual(self.decided(refused), [promoted(s, 160, *FORK)])
+
     def test_promotion_needs_every_rule_2_check(self):
         # Each state breaks one condition of rule 2 for the approved fork update 160. Rules 7 to
         # 10 may act on some of them, so only the Promote is asserted.
@@ -773,6 +800,23 @@ class DecideTest(unittest.TestCase):
                             "broken, without live": as_first(broken, 160)}.items():
             with self.subTest(what):
                 self.assertEqual(self.decided(state), relink160)
+
+    def test_relinked_set_without_a_reason_suppresses_the_relink(self):
+        # Important 1, R64: approved 160 has live's three commits and tags, live resolves and its
+        # records are current, and [extra] has moved past the kconfig 160 links. 160 is relinked
+        # (rule 2a). The relinked 161, current and awaiting its lane, has no reason to promote
+        # either, and still suppresses the relink: rule 2a's check needs no reason.
+        live = base(LIVE)
+        c = changed_manifest(live.candidates[160], {"linked.kconfig": "6.33.0"})
+        s = with_status(with_extra(with_candidate(live, c, current=True), {"kconfig": "6.34.0"}),
+                        KW, KWIN, ARCH, description="set=160")
+        self.assertEqual(self.decided(s), [built(candidate_request(c)), reported("relink-160")])
+        relinked = renumbered(c, 161, {"target": "extra", "linked.kconfig": "6.34.0"})
+        covered = with_candidate(s, relinked, current=True)
+        self.assertEqual(self.decided(covered), [])
+        # Without a reason the relink waits for nothing of live's: an unknown live resolution
+        # does not keep 161 from covering it.
+        self.assertEqual(self.decided(replace(covered, live_resolution=None)), [])
 
     def test_relink_only_for_a_set_that_can_still_be_promoted(self):
         s = with_extra(linking(base(FORK_UPDATE), 160, "6.33.0"), {"kconfig": "6.34.0"})
