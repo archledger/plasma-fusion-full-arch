@@ -24,10 +24,9 @@
 # repos.sh writes, and pacman reads its database at URL/NAME.db. URL and SERVER_ROOT are https://
 # or file:// URLs, without whitespace or "#".
 #
-# [NAME] comes first, as users and the candidate trials configure the full profile's repository
-# (a one-transaction KWin replacement needs it there): pacman takes a dependency's exact name from
-# the first repository that has it, so where [NAME] and Arch both have a package of one name,
-# [NAME]'s is the one resolved.
+# [NAME] comes first, as users and the candidate trials configure the full profile's repository:
+# pacman takes a dependency's exact name from the first repository that has it, so where [NAME]
+# and Arch both have a package of one name, [NAME]'s is the one resolved.
 #
 # Dependencies only. pacman's print operations skip its conflict checks: pacman 7.1.0 sets
 # ALPM_TRANS_FLAG_NOCONFLICTS for every --print operation (src/pacman/pacman.c:1292-1298, "set up

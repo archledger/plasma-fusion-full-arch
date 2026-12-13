@@ -13,8 +13,10 @@
 # - The key: a disposable one in a temporary GNUPGHOME, passed in PRIVATE_FIXTURE, a name the
 #   credential filters do not match, so only bin/promote.sh's own export -n keeps it from the
 #   checks. Sentinels first on PATH (gh, bash, python, python3, gpg, git, curl, pacman,
-#   pacman-conf, repo-add, bsdtar, vercmp) record any process that saw it, and gpg each key import.
-#   A refusal must leave no key import, no sign-set.sh run, no output and no publish-args file.
+#   pacman-conf, repo-add, bsdtar, vercmp, and the mktemp, chmod, ln and rm promote.sh runs around
+#   signing) record any process that saw it, and gpg each key import.
+#   sign-set.sh must get no token variable. A refusal must leave no key import, no sign-set.sh
+#   run, no output and no publish-args file; a write that fails after signing, no publish-args file.
 #
 #   bash tests/promote-unit.sh DIR [CHECK...]
 set -euo pipefail
@@ -81,11 +83,25 @@ for name in sign-set verify-provenance resolve arch-versions; do
 done
 cat >"$tree/bin/sign-set.sh" <<'SH'
 #!/bin/bash
-# promote-unit.sh: records each signing run and which key variables it got, then the real
-# sign-set.sh signs.
-printf '%s | env:%s%s\n' "$*" "${PRIVATE_FIXTURE:+ PRIVATE_FIXTURE}" \
+# promote-unit.sh: records each signing run, every token variable it got (any name with TOKEN in
+# it, as the credential filters match) and which key variables it got, then the real sign-set.sh
+# signs. Once it has signed, WRITE_LIMIT caps the size of the files promote.sh can write (as a
+# full disk would), or ARGS_APPEAR appears as the publish-args file, as if written meanwhile.
+tokens=''
+for name in $(compgen -e); do
+  if [[ ${name^^} == *TOKEN* ]]; then tokens+=" $name"; fi
+done
+printf '%s | tokens:%s | env:%s%s\n' "$*" "$tokens" "${PRIVATE_FIXTURE:+ PRIVATE_FIXTURE}" \
   "${ARCH_REPO_SIGNING_KEY:+ ARCH_REPO_SIGNING_KEY}" >>"$SIGN_LOG"
-exec bash "${0%/*}/sign-set.real.sh" "$@"
+if [ -z "${WRITE_LIMIT-}${ARGS_APPEAR-}" ]; then exec bash "${0%/*}/sign-set.real.sh" "$@"; fi
+bash "${0%/*}/sign-set.real.sh" "$@" || exit
+if [ -n "${ARGS_APPEAR-}" ]; then printf '%s\n' "$ARGS_APPEAR" >"${SIGN_LOG%/*}/publish-args"; fi
+if [ -n "${WRITE_LIMIT-}" ]; then
+  (
+    unset PRIVATE_FIXTURE ARCH_REPO_SIGNING_KEY
+    exec prlimit --pid "$PPID" --fsize="$WRITE_LIMIT"
+  )
+fi
 SH
 cat >"$tree/bin/verify-provenance.sh" <<'SH'
 #!/bin/bash
@@ -178,7 +194,8 @@ fi
 exec "$real" "$@"
 SH
 chmod 755 "$L/sentinel"
-for tool in bash python python3 gpg git curl pacman pacman-conf repo-add bsdtar vercmp; do
+for tool in bash python python3 gpg git curl pacman pacman-conf repo-add bsdtar vercmp mktemp \
+  chmod ln rm; do
   printf '#!/bin/bash\nexec %q %q %q "$@"\n' "$L/sentinel" "$tool" "$(command -v "$tool")" \
     >"$L/fake/$tool"
   chmod 755 "$L/fake/$tool"
@@ -336,7 +353,8 @@ PY
 chmod 755 "$L/fake/gh"
 fakes_resolved() {
   local name
-  for name in gh bash python python3 gpg git curl pacman pacman-conf repo-add bsdtar vercmp; do
+  for name in gh bash python python3 gpg git curl pacman pacman-conf repo-add bsdtar vercmp \
+    mktemp chmod ln rm; do
     if [ "$(PATH="$L/fake:$PATH" command -v "$name")" != "$L/fake/$name" ]; then
       echo "the fake $name is not the resolved executable" >&2
       exit 1
@@ -346,9 +364,12 @@ fakes_resolved() {
 
 CHECK=setup
 PUBLISH_ARGS=''
+AFTER_SIGNING=''
 # verdict EXPECTED REASON STATUS: the run ended as expected and no checking process saw the key.
 # A refusal imported no key, ran no sign-set.sh and wrote no output; a promotion imported the key
-# once, in its one sign-set.sh run, and wrote exactly what publish-live.sh publishes.
+# once, in its one sign-set.sh run, which got no token, and wrote exactly what publish-live.sh
+# publishes. With AFTER_SIGNING (the publish-args file's content afterwards, or "none" for no
+# file), the run signed like a promotion and then failed to write the publish arguments.
 verdict() {
   local expected=$1 reason=$2 status=$3
   if [ "$status" != "$expected" ] || { [ -n "$reason" ] && ! grep -Fq -- "$reason" "$L/log"; }; then
@@ -362,11 +383,12 @@ verdict() {
     echo "$CHECK: a process other than sign-set.sh saw the key's variable, or curl ran" >&2
     exit 1
   fi
-  if compgen -G "$L/.promote.*" >/dev/null || compgen -G "$L/.sign-set.*" >/dev/null; then
-    echo "$CHECK: a staging directory was left behind" >&2
+  if compgen -G "$L/.promote.*" >/dev/null || compgen -G "$L/.sign-set.*" >/dev/null ||
+    compgen -G "$L/.publish-args.*" >/dev/null; then
+    echo "$CHECK: a staging directory or temporary file was left behind" >&2
     exit 1
   fi
-  if [ "$expected" != 0 ]; then
+  if [ "$expected" != 0 ] && [ -z "$AFTER_SIGNING" ]; then
     if [ -s "$IMPORTS" ] || [ -s "$SIGN_LOG" ] || [ -e "$L/out" ] ||
       [ -e "$L/publish-args" ]; then
       cat "$IMPORTS" "$SIGN_LOG" >&2
@@ -376,8 +398,14 @@ verdict() {
     fi
   else
     # R46: exactly one line, --first or --previous P, as sign-set.sh signed: with --first or
-    # against a live baseline. Nothing unless asked for.
-    if [ -n "$PUBLISH_ARGS" ]; then
+    # against a live baseline. Nothing unless asked for. After a failed write, no file of
+    # promote.sh's, not even an empty or truncated one; one that appeared meanwhile stays.
+    if [ -n "$AFTER_SIGNING" ]; then
+      if [ "$(cat -- "$L/publish-args" 2>/dev/null || echo none)" != "$AFTER_SIGNING" ]; then
+        echo "$CHECK: the publish-args file is not '$AFTER_SIGNING' after a failed write" >&2
+        exit 1
+      fi
+    elif [ -n "$PUBLISH_ARGS" ]; then
       local line
       if [ ! -f "$PUBLISH_ARGS" ] || [ -L "$PUBLISH_ARGS" ]; then
         echo "$CHECK: promoted, but no publish arguments were written" >&2
@@ -394,6 +422,11 @@ verdict() {
         echo "$CHECK: the publish arguments are not one line that matches the signing" >&2
         exit 1
       fi
+      # The mode a new file gets: 0666 less the umask.
+      if [ "$(stat -c %a -- "$PUBLISH_ARGS")" != "$(printf '%o' $((0666 & ~$(umask))))" ]; then
+        echo "$CHECK: the publish-args file has mode $(stat -c %a -- "$PUBLISH_ARGS")" >&2
+        exit 1
+      fi
     elif [ -e "$L/publish-args" ]; then
       echo "$CHECK: publish arguments written though not asked for" >&2
       exit 1
@@ -401,6 +434,12 @@ verdict() {
     if [ "$(grep -c -- '--import' "$IMPORTS")" != 1 ] || [ "$(wc -l <"$SIGN_LOG")" != 1 ]; then
       cat "$IMPORTS" "$SIGN_LOG" >&2
       echo "$CHECK: expected one key import in one sign-set.sh run" >&2
+      exit 1
+    fi
+    # The token stays with the checks: sign-set.sh, like build.yml's signing step, gets none.
+    if ! grep -q ' | tokens: | env:' "$SIGN_LOG"; then
+      cat "$SIGN_LOG" >&2
+      echo "$CHECK: sign-set.sh got a token" >&2
       exit 1
     fi
     PYTHONPATH=$tree python - "$keys" "$L/out" <<'PY' ||
@@ -418,15 +457,19 @@ PY
 }
 
 # promote EXPECTED REASON WORLD AFILE [set=N] [mirror=NAME] [publish-args=no] [key-env=default]
-#   [ENV=VALUE...] [-- OPTION...]: run bin/promote.sh for set N (160) of WORLD with the proposed
-# evidence AFILE, [extra] at the mirror NAME (base), as Task 11's promote job would, and judge it
-# (verdict). It asks for --publish-args $L/publish-args unless publish-args=no, and passes the key
-# in PRIVATE_FIXTURE with --key-env, or with key-env=default in ARCH_REPO_SIGNING_KEY without it.
+#   [after-signing=CONTENT] [ENV=VALUE...] [-- OPTION...]: run bin/promote.sh for set N (160) of
+# WORLD with the proposed evidence AFILE, [extra] at the mirror NAME (base), as Task 11's promote
+# job would, and judge it (verdict). It asks for --publish-args $L/publish-args unless
+# publish-args=no, and passes the key in PRIVATE_FIXTURE with --key-env, or with key-env=default in
+# ARCH_REPO_SIGNING_KEY without it. after-signing=CONTENT sets AFTER_SIGNING (verdict); promote.sh
+# then runs with SIGXFSZ ignored, so a WRITE_LIMIT fails its writes as a full disk would instead
+# of killing it, and writes its messages to a pipe, which the limit does not cover.
 promote() {
   local expected=$1 reason=$2 world=$3 afile=$4 n=160 mirror=base status=0 envs=() opts=()
   local key=(PRIVATE_FIXTURE="$private") key_opts=(--key-env PRIVATE_FIXTURE)
-  local publish=(--publish-args "$L/publish-args")
+  local publish=(--publish-args "$L/publish-args") run
   PUBLISH_ARGS=$L/publish-args
+  AFTER_SIGNING=''
   shift 4
   while [ $# -gt 0 ]; do
     case $1 in
@@ -435,6 +478,7 @@ promote() {
       mirror=*) mirror=${1#mirror=} ;;
       publish-args=no) publish=() PUBLISH_ARGS='' ;;
       key-env=default) key=(ARCH_REPO_SIGNING_KEY="$private") key_opts=() ;;
+      after-signing=*) AFTER_SIGNING=${1#after-signing=} ;;
       *) envs+=("$1") ;;
     esac
     shift
@@ -447,10 +491,18 @@ promote() {
   : >"$SIGN_LOG"
   : >"$PROV_LOG"
   fakes_resolved
-  env "${key[@]}" GH_STATE="$(wd "$world")" GH_TOKEN=test-token "${envs[@]}" \
-    PATH="$L/fake:$PATH" bash "$tree/bin/promote.sh" --repo "$repo" --set "$n" \
-    --keys-dir "$keys" --approval "$A/$afile" "${key_opts[@]}" "${publish[@]}" \
-    --server-root "file://$L/mirrors/$mirror" "${opts[@]}" "$L/out" >"$L/log" 2>&1 || status=$?
+  run=(env "${key[@]}" GH_STATE="$(wd "$world")" GH_TOKEN=test-token "${envs[@]}"
+    PATH="$L/fake:$PATH" bash "$tree/bin/promote.sh" --repo "$repo" --set "$n"
+    --keys-dir "$keys" --approval "$A/$afile" "${key_opts[@]}" "${publish[@]}"
+    --server-root "file://$L/mirrors/$mirror" "${opts[@]}" "$L/out")
+  if [ -n "$AFTER_SIGNING" ]; then
+    (
+      trap '' XFSZ
+      exec "${run[@]}"
+    ) 2>&1 | cat >"$L/log" || status=$?
+  else
+    "${run[@]}" >"$L/log" 2>&1 || status=$?
+  fi
   verdict "$expected" "$reason" "$status"
 }
 
@@ -1193,10 +1245,50 @@ check_promote_rechecks_live_before_signing() {
     { echo "$CHECK: sign-set.sh did not get ARCH_REPO_SIGNING_KEY" >&2; exit 1; }
   # Without --publish-args, nothing is written.
   promote 0 '' w0 w0 publish-args=no
+  # No token reaches sign-set.sh, whatever its name or case (verdict checks every promotion).
+  promote 0 '' w0 w0 GITHUB_TOKEN=test-github GH_ENTERPRISE_TOKEN=x ACTIONS_RUNTIME_TOKEN=y \
+    ci_token=z
+  # The publish arguments cannot be written once set 160 is signed: exit 2, OUTDIR signed but not
+  # to be published, and no publish-args file, not even an empty (WRITE_LIMIT=0) or truncated
+  # (WRITE_LIMIT=1) one. A file that appears meanwhile is never replaced.
+  promote 2 'set 160 is signed in' w0 w0 after-signing=none WRITE_LIMIT=0
+  grep -Fq 'do not publish it' "$L/log" || { echo "$CHECK: no warning" >&2; exit 1; }
+  promote 2 'do not publish it' w0 w0 after-signing=none WRITE_LIMIT=1
+  promote 2 'do not publish it' w0 w0 after-signing='--first written meanwhile' \
+    ARGS_APPEAR='--first written meanwhile'
   # Usage errors stop before anything runs: a bad variable name, an existing output.
-  # R46: the publish-args file must be new and outside OUTDIR.
+  # R46: the publish-args file must be new and outside OUTDIR, in a directory that exists and
+  # that promote.sh can write to: root-only is mode 555, and promote.sh runs as root without
+  # CAP_DAC_OVERRIDE, which would let root write anyway.
   echo keep >"$L/args-exists"
   PUBLISH_ARGS=''
+  AFTER_SIGNING=''
+  mkdir -p "$L/root-only"
+  chmod 555 "$L/root-only"
+  local where file as
+  for where in missing file root-only; do
+    as=()
+    case $where in
+      missing) file=$L/no-such-dir/args ;;
+      file) file=$L/args-exists/args ;;
+      root-only)
+        file=$L/root-only/args
+        as=(setpriv --bounding-set '-dac_override,-dac_read_search')
+        ;;
+    esac
+    status=0
+    rm -rf -- "$L/out" "$L/publish-args"
+    : >"$IMPORTS"
+    : >"$LEAKS"
+    : >"$GH_LOG"
+    : >"$SIGN_LOG"
+    "${as[@]}" env PRIVATE_FIXTURE="$private" GH_STATE="$(wd w0)" PATH="$L/fake:$PATH" \
+      bash "$tree/bin/promote.sh" --repo "$repo" --set 160 --keys-dir "$keys" \
+      --approval "$A/w0" --key-env PRIVATE_FIXTURE --publish-args "$file" "$L/out" \
+      >"$L/log" 2>&1 || status=$?
+    verdict 2 "the publish-args file's directory must exist and be writable" "$status"
+    [ ! -s "$GH_LOG" ] || { echo "$CHECK: a usage error reached gh" >&2; exit 1; }
+  done
   for args in "--key-env NOT-A-NAME $L/out" "--key-env PRIVATE_FIXTURE $L/sets" \
     "--bogus x $L/out" "--set 161 $L/out" "--publish-args $L/out/args $L/out" \
     "--publish-args $L/out $L/out" "--publish-args $L/args-exists $L/out" \
@@ -1217,7 +1309,8 @@ check_promote_rechecks_live_before_signing() {
   [ "$(cat "$L/args-exists")" = keep ] || { echo "$CHECK: an existing file changed" >&2; exit 1; }
   PATH="$L/fake:$PATH" bash "$tree/bin/promote.sh" --help >"$L/log" 2>&1
   grep -q '^  11  the approval evidence' "$L/log" || { echo "$CHECK: --help" >&2; exit 1; }
-  echo "  OK $CHECK: live changing or unreadable refused; key variables; publish-args; usage"
+  echo "  OK $CHECK: live changing or unreadable refused; key and token variables; publish-args" \
+    "written whole or not at all; usage"
 }
 
 # The world of a missing live dependency (check_promote_replaces_missing_live_dependency): live 157

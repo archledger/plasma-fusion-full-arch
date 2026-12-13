@@ -33,12 +33,17 @@ channel and nothing else.
 
 ## Repositories
 
-The live repository, for users:
+The live repository, for users. Its section goes first in `/etc/pacman.conf`, above `[core]` and
+`[extra]`:
 
 ```ini
 [plasma-fusion-full]
 Server = https://github.com/archledger/plasma-fusion-full-arch/releases/latest/download
 ```
+
+pacman takes a package from the first repository that has its name. `bin/resolve.sh` and the
+candidate trials resolve the full profile with its repository first, so a machine that lists it
+later may not install the packages those checks resolved.
 
 Each live publication is a new release, so `releases/latest/download` switches the database, its
 signature and the packages at once. There is no `SigLevel` line: Arch's default requires signed
@@ -143,19 +148,27 @@ Exit codes (also in `bin/publish-live.sh --help`):
   with `published and verified:`.
 
 Which of 2, 6 and 13 an unexpected failure gets depends only on how far publication got: 2
-until `gh release edit` has published the draft, 6 from then (or as soon as a rerun finds
-`live-<R>` already published) until the latest and download checks pass, and 13 after them.
+until the publisher runs `gh release edit`, 6 from then (or as soon as a rerun finds `live-<R>`
+already published) until the latest and download checks pass, and 13 after them. After the edit,
+only a release that, read again, is still a draft exits 2.
 
 Tests shorten the wait with `PUBLISH_LIVE_INTERVAL` (whole seconds); the workflow does not set
 it.
 
 ### Recovering a live publication
 
+A rerun resumes only with the very signed OUTDIR of the run that failed: signing again gives other
+signature bytes, which a draft or a published `live-<R>` does not match. Neither CI caller keeps
+that output, since both sign again on every run; for them, see "Recovering a rebuild's
+publication" and "Recovering a promotion's publication". The reruns below are for a caller that
+kept OUTDIR.
+
 - Exit 2 leaves every published release as it was. An interrupted run can leave the draft
   `live-<R>`. Rerunning with the same signed output resumes it: it keeps the assets that match
   exactly, uploads the rest and publishes. After a failed `gh release edit`, the publisher
   reads the release: a draft exits 2 and resumes the same way. A published release, or one
-  whose state cannot be read, goes on to the latest check.
+  whose state cannot be read, goes on to the latest check. If gh cannot even start for that
+  read, the publisher exits 6.
 - Exit 5 leaves the draft unpublished. A draft with an unexpected, incomplete or different
   asset, another title, another target or the prerelease flag is never reused. Inspect it,
   delete it (`gh release delete live-<R>`; a draft has no tag yet) and rerun. Two drafts that
@@ -331,8 +344,10 @@ imports the key. The key's variable is already out of the environment of every p
   `source=<repo>@<commit>` (the fork for `kwin-fusion`, Plasma Fusion for `plasma-fusion`, the
   recipes for `plasma-fusion-full`, as `check-set.sh` defines them), `recipes=<commit>` and
   `set=<N>`. `kwin-fusion`'s version must be the one the fork tag gives, and `plasma-fusion`'s
-  the one in the Plasma Fusion tag `v<pkgver>`. A promotion can apply the same function to the
-  candidate, with the digests its signed artifact record binds.
+  the one in the Plasma Fusion tag `v<pkgver>`. A promotion does not call this function on the
+  candidate: `check-set.sh` checks the same for all nine of its packages, against the `set.json`
+  its signed artifact record binds (each digest, the `.PKGINFO`, the versions from both tags and
+  the `xdata` lines).
 - Each versioned dependency on a Qt
   module is the exact pin at the manifest's `built_against` version, and each module is pinned
   that way by at least one package. A plain dependency on a Qt module is accepted: no Qt move can
@@ -384,9 +399,9 @@ other publication changes live in between. A rebuild has passed `verify-set` (pr
    between the check and the signing.
 2. `sign-set.sh --live-baseline` verifies LIVE again and signs.
 3. `publish-live.sh --previous P` publishes `live-<R>`, P being the set in LIVE, so a live set
-   changed by hand since the check is refused before any release changes. The step summary says
-   what its exit code means. Exit 6 or 13 means live may have changed, so neither is reported as
-   a refusal.
+   changed by hand since the check is refused before any release changes. The step summary, and
+   the failure issue, say what its exit code means. Exit 6 or 13 means live may have changed, so
+   neither is reported as a refusal or a failed build.
 
 Neither the dispatch nor `verify-set`'s success decides whether a rebuild reaches live. A live
 set that changed after `verify-set` ran is refused here, before the key is read.
@@ -485,18 +500,22 @@ baseline, or with `--first` for the first set, into OUTDIR. `publish-live.sh --p
 `--first`) publishes it.
 
 `--publish-args FILE` (ruling R46) is how Task 11's promote job gets those arguments. FILE must
-not exist yet and must lie outside OUTDIR, or promote.sh exits 2 before any check. On exit 0 only,
-promote.sh writes exactly one line there:
+not exist yet, must lie outside OUTDIR, and its directory must exist and be writable, or
+promote.sh exits 2 before any check. On exit 0 only, promote.sh writes exactly one line there:
 
 - `--first` when it signed the first set;
 - `--previous P` otherwise, P being the live set it verified and read again under the lock.
 
-The job passes that line to `publish-live.sh`. Nothing is written on any refusal. If signing
-succeeds but the file cannot be written, promote.sh exits 2, and OUTDIR must not be published.
+The job passes that line to `publish-live.sh`. Nothing is written on any refusal. The line goes
+to a temporary file beside FILE, which is then linked into place, so FILE never exists empty or
+truncated, and a file that appeared meanwhile is never replaced. If signing succeeds but the
+line cannot be written, promote.sh exits 2, leaves no FILE, and OUTDIR must not be published.
 
 The key is the armored private key in VAR, `ARCH_REPO_SIGNING_KEY` by default. Before any
 program starts, `promote.sh` takes VAR and `ARCH_REPO_SIGNING_KEY` out of the environment and
-never reads the key. Only `sign-set.sh` gets VAR back, once every check has passed.
+never reads the key. Only `sign-set.sh` gets VAR back, once every check has passed. It gets no
+token: `GH_TOKEN`, `GITHUB_TOKEN` and every other variable with `TOKEN` in its name stay with the
+checks, as `build.yml` keeps the token and the key in separate steps.
 
 Other refusals exit 2: a usage error, a set not eligible, live unreadable, inconsistent or
 changed meanwhile, or a probe error. Only exit 0 leaves a signed OUTDIR to publish.
@@ -507,6 +526,27 @@ What to do after a refusal:
 - After 11 for a status 90 days old, rerun that lane; for `--first-promote`, check the owner's
   selection against live.
 - After 9, wait for `[extra]`, or relink as a new candidate built against `[extra]`.
+
+### Recovering a promotion's publication
+
+The signed output exists only in the job that ran `promote.sh`, and a fresh promotion signs set N
+again, with signatures that differ from those already uploaded. So, as for a rebuild, a rerun of
+`publish-live.sh` resumes nothing: it stops at a draft or published `live-<N>` with other
+signatures.
+
+- Exit 2 changed no published release, but may have left the draft `live-<N>`. Exit 5 leaves the
+  draft unpublished because its assets differ. In both cases a maintainer deletes any draft
+  `live-<N>` (`gh release delete live-<N>`; a draft has no tag yet), and a fresh promotion of N
+  runs every check again and signs again.
+- Exit 6: `live-<N>` may be published, but GitHub's latest release or its download was not
+  confirmed. Check `gh api repos/OWNER/NAME/releases/latest` and
+  `releases/latest/download/set.json`. If `live-<N>` is published, latest and serves its own
+  `set.json`, live is fine as it is. If it is wrong, the owner decides on a rollback, for
+  example `gh release edit live-<P> --latest` (after the first promotion there is no earlier
+  live set). Do not promote N again: it signs again, and `publish-live.sh` stops at a published
+  `live-<N>` whose signatures differ.
+- Exit 13: `live-<N>` is published and verified, and only pruning failed. Nothing needs undoing;
+  the next live publication prunes again, or a maintainer deletes the old releases by hand.
 
 ## Asking Arch
 
@@ -552,6 +592,10 @@ issue is updated, with one comment per change, rather than opened again, and it 
 the condition clears. Each run's job summary says the same, and archledger/plasma-fusion's daily
 watcher reports when the watch itself stops running.
 
+When a rebuild's `publish-live` step fails, the build itself passed, and its issue says how far
+live publication got instead: refused (exit 2 or 5), possibly published but not verified (6), or
+published and verified with pruning incomplete (13).
+
 ## The repository key
 
 `keys/plasma-fusion-full-arch.asc` is the public signing key. Compare `keys/FINGERPRINT`
@@ -580,8 +624,10 @@ files removed. Preserve the old public key and certificate separately. Update bo
 and both fingerprint pins together in reviewed changes. Verify a fresh candidate in a clean
 guest before resuming distribution. Users must verify the new fingerprint independently and
 replace their old trust entry before updating. `publish-live.sh` checks the previous live set's
-signatures with the current pin, so it refuses to carry a set the old key signed. How the first
-live set after a rotation is published is still to be decided.
+signatures with the current pin, so it refuses to carry a set the old key signed. The live gates
+refuse a live baseline the old key signed too (`Verifier` in `livegate.verify_baseline`), so no
+rebuild or promotion runs either. How the first live set after a rotation is published is still
+to be decided.
 
 **Revocation.** If the key is lost or compromised, stop signing, remove the environment secret
 and warn users to disable the repository. In an isolated keyring import the old public key,

@@ -73,7 +73,7 @@ class Refused(ValueError):
 
 class Progress:
     """How far publication got, which sets the exit status of any other failure: 2 while no
-    published release can have changed, 6 once live-R may be published (after the edit, or on
+    published release can have changed, 6 once live-R may be published (from the edit on, or on
     the resume path) until the latest checks pass, and 13 after they have."""
 
     def __init__(self):
@@ -395,7 +395,8 @@ def verify_latest(repo: str, number: int, data: bytes, interval: int) -> None:
 
 
 def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> bool:
-    """Publish the checked draft as latest. A failed edit that left a draft raises (exit 2).
+    """Publish the checked draft as latest. Only a failed edit that the release, read again, shows
+    left a draft is refused (exit 2); any other failure here may follow a publication (exit 6).
     Returns whether the release's state is unknown after a failed edit."""
     try:
         gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest")
@@ -406,8 +407,8 @@ def publish_draft(repo: str, releases: str, tag: str, draft_id: int) -> bool:
         except ValueError:
             state = None
         if isinstance(state, dict) and state.get("draft") is True:
-            raise ValueError(f"gh release edit failed; {tag} is still a draft. "
-                             "Rerun to resume") from None
+            raise Refused(f"gh release edit failed; {tag} is still a draft. "
+                          "Rerun to resume") from None
         print(f"gh release edit failed; checking whether {tag} is published and latest",
               file=sys.stderr)
         return not (isinstance(state, dict) and state.get("draft") is False)
@@ -525,8 +526,9 @@ def publish(args, progress: Progress) -> None:
             if missing:
                 gh("release", "upload", tag, "--repo", args.repo, *missing)
             check_assets(label, asset_list(releases, draft_id), expected, releases)
+            # From the edit on live-R may be published, even if gh or the read after it fails.
+            progress.status = 6
             unknown = publish_draft(args.repo, releases, tag, draft_id)
-            progress.status = 6  # from here live-R may be published
             confirm_latest(releases, tag, draft_id, unknown)
         verify_latest(args.repo, number, data, interval)
         progress.status = 13  # published and verified, even if cleanup fails

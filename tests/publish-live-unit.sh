@@ -304,6 +304,7 @@ PY
 cat >"$work/inject.py" <<'PY'
 """inject.py MODE ARG...: run publish-live's main() with one failure injected (R37)."""
 import errno
+import re
 import subprocess
 import sys
 import tempfile
@@ -312,11 +313,22 @@ from arch_repo import live
 
 mode, *argv = sys.argv[1:]
 sys.argv = ["publish-live", *argv]
-run, starts = subprocess.run, []
+run, starts, edits = subprocess.run, [], []
 
 
 def injected(*args, **kwargs):
     raise RuntimeError("injected")
+
+
+def reread_cannot_start(command, *args, **kwargs):
+    # gh cannot start when the publisher reads the release again after gh release edit failed.
+    if command[:3] == ["gh", "release", "edit"]:
+        edits.append(command)
+    elif edits and command[:2] == ["gh", "api"] and re.fullmatch(
+            r"repos/example/arch/releases/[0-9]+", command[2]):
+        print(f"injected: {' '.join(command)} did not start", file=sys.stderr)
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", "gh")
+    return run(command, *args, **kwargs)
 
 
 def curl_cannot_start(command, *args, **kwargs):
@@ -342,6 +354,8 @@ class FailingCleanup(tempfile.TemporaryDirectory):
 
 if mode.startswith("curl-"):
     subprocess.run = curl_cannot_start
+elif mode == "reread":
+    subprocess.run = reread_cannot_start
 elif mode == "verify":
     live.verify_latest = injected
 elif mode == "resume":
@@ -1100,6 +1114,24 @@ check_maps_failures_by_stage() {
   run_injected 0 'Published live-158' curl-flaky "$s158" --previous 157
   grep -Fqx 'curl start attempts: 2' "$work/output"
   test "$(wc -l <"$CURL_LOG")" = 1
+  # gh release edit failed and the release cannot be read again because gh does not start: the
+  # edit may have published live-158 (FAIL_EDIT=after did, before did not), so exit 6, never 2.
+  local edit
+  for edit in before after; do
+    restore_state 157
+    FAIL_EDIT=$edit run_injected 6 "$unverified: [Errno 2] No such file or directory: 'gh'" \
+      reread "$s158" --previous 157
+    grep -Eq '^injected: gh api repos/example/arch/releases/[0-9]+ did not start$' "$work/output"
+    test ! -s "$CURL_LOG"
+    if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
+    if [ "$edit" = before ]; then
+      test "$(query draft live-158)" = true
+      test "$(query latest)" = live-157
+    else
+      test "$(query draft live-158)" = false
+      test "$(query latest)" = live-158
+    fi
+  done
   restore_state 157
   run_injected 6 "$unverified: RuntimeError: injected" verify "$s158" --previous 157
   test "$(query draft live-158)" = false

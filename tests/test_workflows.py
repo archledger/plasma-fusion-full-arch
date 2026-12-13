@@ -1306,7 +1306,7 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                    "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "GH_LOG": str(tmp / "gh.log"),
                    "IMPORTS": str(tmp / "imports"), "CALLS": str(tmp / "calls"),
                    "SET_DIR": str(tmp / "set-dir"), "SIGNED_DIR": str(tmp / "signed"),
-                   "LIVE_BASELINE": str(tmp / "baseline")}
+                   "LIVE_BASELINE": str(tmp / "baseline"), "GITHUB_OUTPUT": str(tmp / "output")}
 
             def download(step):
                 self.assertEqual(step["with"]["artifact-ids"],
@@ -1403,12 +1403,13 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
             (root / "baseline/set.json").write_text('{"set": 157}\n')
             for status, words in expected.items():
                 with self.subTest(status=status):
-                    summary = root / "summary"
+                    summary, output = root / "summary", root / "output"
                     summary.write_text("")
+                    output.write_text("")
                     env = {"PATH": os.environ["PATH"], "STATUS": str(status), "SET": "160",
                            "GITHUB_REPOSITORY": REPOSITORY, "SIGNED_DIR": str(root / "signed"),
                            "LIVE_BASELINE": str(root / "baseline"),
-                           "GITHUB_STEP_SUMMARY": str(summary)}
+                           "GITHUB_STEP_SUMMARY": str(summary), "GITHUB_OUTPUT": str(output)}
                     result = subprocess.run(["bash", "-c", live["run"]], cwd=root, env=env,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, status, result.stderr)
@@ -1417,6 +1418,8 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                         self.assertIn(word, text)
                     if status in (6, 13):
                         self.assertNotIn("refused", text)
+                    # The report job words its issue by this status, failed step or not.
+                    self.assertEqual(output.read_text(), f"status={status}\n")
 
     def test_report_uses_issues_write_only_after_a_build_workflow_failure(self):
         report = self.job("report")
@@ -1427,6 +1430,72 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
         self.assertNotIn("environment", report)
         step = self.step(report, "report-failure")
         self.assertIn('bin/report.sh open "build-$KIND-$TARGET"', step["run"])
+
+    def test_report_says_how_far_live_publication_got(self):
+        # publish-live.sh's exit status reaches the report through publish-repo's outputs. The
+        # runner records a failed step's outputs and evaluates a failed job's outputs too
+        # (actions/runner: ActionRunner processes file commands in a finally block; FinalizeJob
+        # evaluates job outputs whatever the result). After exit 6 or 13 the build passed and
+        # live may have changed: neither is called a failed build or a refusal.
+        publish, report = self.job("publish-repo"), self.job("report")
+        self.assertEqual(publish["outputs"],
+                         {"live-status": "${{ steps.publish-live.outputs.status }}"})
+        step = self.step(report, "report-failure")
+        self.assertEqual({k: step["env"][k] for k in ("SET", "LIVE_STATUS")},
+                         {"SET": SET_OUTPUT,
+                          "LIVE_STATUS": "${{ needs.publish-repo.outputs.live-status }}"})
+        expected = {
+            "": ("Arch rebuild build failed for extra",
+                 ["The Arch rebuild build for extra failed."]),
+            "2": ("Arch rebuild for extra: live publication of set 160 refused",
+                  ["Live publication of set 160 was refused (publish-live exit 2)",
+                   "no published release changed",
+                   "A draft live-160 may remain", "Recovering a rebuild's publication"]),
+            "5": ("Arch rebuild for extra: live publication of set 160 refused",
+                  ["Live publication of set 160 was refused (publish-live exit 5)",
+                   "the draft live-160 differs from the signed set and stays a draft",
+                   "Recovering a rebuild's publication"]),
+            "6": ("Arch rebuild for extra: set 160 may be published, not verified",
+                  ["Set 160 may be published as live-160 and is not verified",
+                   "(publish-live exit 6)", "releases/latest",
+                   "Recovering a rebuild's publication", "Do not rerun the job"]),
+            "13": ("Arch rebuild for extra: set 160 published and verified, pruning incomplete",
+                   ["Set 160 is published as live-160 and verified (publish-live exit 13)",
+                    "the follow-up, pruning old live releases, is incomplete",
+                    "The next live publication prunes again"]),
+            "7": ("Arch rebuild for extra: publish-live exited 7",
+                  ["The publish-live step exited 7 for set 160",
+                   "check live-160 and releases/latest"]),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "bin/report.sh").write_text(
+                '#!/bin/bash\nprintf "%s\\n" "$1" "$2" "$3" >"$CALL"\ncat "$4" >>"$CALL"\n')
+            (root / "bin/report.sh").chmod(0o755)
+            for status, (title, words) in expected.items():
+                with self.subTest(status=status):
+                    call = root / "call"
+                    env = {"PATH": os.environ["PATH"], "CALL": str(call), "KIND": "rebuild",
+                           "TARGET": "extra", "SET": "160", "LIVE_STATUS": status,
+                           "GITHUB_SERVER_URL": "https://github.com",
+                           "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "20000000060",
+                           "GITHUB_RUN_ATTEMPT": "1", "GH_TOKEN": "test-token"}
+                    result = subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    operation, key, got, *body = call.read_text().splitlines()
+                    text = "\n".join(body)
+                    self.assertEqual((operation, key, got), ("open", "build-rebuild-extra", title))
+                    for word in words:
+                        self.assertIn(word, text)
+                    self.assertIn(f"[Run 20000000060, attempt 1]({RUNS}/20000000060/attempts/1)",
+                                  text)
+                    if status != "":
+                        self.assertNotIn("build failed", got + text)
+                        self.assertNotIn("failed.", text)
+                    if status not in ("2", "5"):
+                        self.assertNotIn("refused", got + text)
 
 
 class PinTest(unittest.TestCase):
