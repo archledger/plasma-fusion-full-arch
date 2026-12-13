@@ -11,7 +11,8 @@ alone it checks:
   plasma-fusion-full.db and plasma-fusion-full.db.sig. The signature is one good binary signature
   by the key FINGERPRINT pins (live.Verifier, which also refuses a FINGERPRINT naming the owner's
   release key). The database lists exactly set.json's package files, digests, names and versions,
-  and its packages pin each Qt module exactly at set.json's built_against version (Baseline);
+  and its packages pin each Qt module exactly at set.json's built_against version, any versioned
+  Qt dependency being that pin (qt_pins; Baseline);
 - a rebuild (check_rebuild): this run's request binds the set (BUILD_INPUTS, SET,
   GITHUB_REPOSITORY and GITHUB_RUN_ID through publish.check_request). live_set names the
   baseline's set, and the set number is higher. Live's three sources and two tags are equal, and
@@ -87,14 +88,17 @@ def database_entries(path: Path) -> dict[str, dict[str, list[str]]]:
 
 def qt_pins(manifest: Manifest, depends: dict[str, list[str]]) -> dict[str, str]:
     """The exact Qt pins of a set's packages, module to version, from DEPENDS (package name to its
-    dependencies). Every dependency on one of pins.qt_modules must be MODULE=V, V the module's
-    built_against version (any Arch pkgrel matches it), and each module must be pinned."""
+    dependencies). A versioned dependency on one of pins.qt_modules must be MODULE=V, V the
+    module's built_against version (any Arch pkgrel matches it); any other operator or version
+    refuses. A plain MODULE dependency is accepted and pins nothing: no Qt move can break it (set
+    103's plasma-fusion depends on plain qt6-declarative; ruling R39). Each module must be pinned
+    exactly by at least one package."""
     modules = manifest.pins["qt_modules"]
     pins = {}
     for package, deps in sorted(depends.items()):
         for text in deps:
             dep = parse_dep(text)
-            if dep.name not in modules:
+            if dep.name not in modules or not dep.op:
                 continue
             want = manifest.built_against[dep.name]
             if dep.op != "=" or dep.version != want:

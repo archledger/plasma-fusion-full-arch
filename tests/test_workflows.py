@@ -885,13 +885,16 @@ for arg; do [[ $arg != --import ]] || echo "gpg $*" >>"$IMPORTS"; done
 exec /usr/bin/gpg "$@"
 """
 # Stand-ins for the scripts the publish job runs, recording their arguments and which of the
-# signing key and the token they saw; check-rebuild.sh writes the baseline it would.
+# signing key and the token they saw; check-rebuild.sh writes a baseline of live set 157.
 STUB = """\
 #!/bin/bash
 { printf '%s' "${0##*/}"
   printf ' %s' "$@"
   printf ' key=%s token=%s\\n' "${ARCH_REPO_SIGNING_KEY:+yes}" "${GH_TOKEN:+yes}"; } >>"$CALLS"
-if [ "${0##*/}" = check-rebuild.sh ]; then mkdir "${*: -1}"; fi
+if [ "${0##*/}" = check-rebuild.sh ]; then
+  mkdir "${*: -1}"
+  echo '{"set": 157}' >"${*: -1}/set.json"
+fi
 """
 
 
@@ -1344,8 +1347,10 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                              "ARCH_REPO_SIGNING_KEY --keys-dir keys --live-baseline "
                              f"{tmp / 'baseline'} {tmp / 'set-dir'} {tmp / 'signed'} "
                              "key=yes token=")
+            # R40: publish-live.sh gets the live set the gate verified, from its baseline.
+            self.assertIn('"$LIVE_BASELINE/set.json"', live["run"])
             self.assertEqual(live_call, f"publish-live.sh --repo {REPOSITORY} --keys-dir keys "
-                             f"{tmp / 'signed'} key= token=yes")
+                             f"--previous 157 {tmp / 'signed'} key= token=yes")
 
             # Live changed after verify-set passed: live-158 is now the latest release, and the
             # request rebuilds 157. The real check refuses it under the lock, so the signing

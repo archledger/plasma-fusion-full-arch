@@ -667,9 +667,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # The live set the check verified under this lock, from the baseline it wrote and
+          # sign-set.sh verified again: publish-live.sh refuses unless it is still the newest
+          # live release (R40). A rebuild never uses --first: it needs a live set.
+          previous=$(python -P -c 'import json, sys; print(json.load(open(sys.argv[1]))["set"])' \
+            "$LIVE_BASELINE/set.json")
           status=0
-          bin/publish-live.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys "$SIGNED_DIR" ||
-            status=$?
+          bin/publish-live.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys \
+            --previous "$previous" "$SIGNED_DIR" || status=$?
           # Exit 6 and 13 are not refusals: live may have changed (bin/publish-live.sh --help).
           case $status in
             0) echo "Published set $SET as the latest live release." ;;

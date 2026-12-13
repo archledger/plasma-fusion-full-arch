@@ -4,8 +4,9 @@
 
 Users' Server is releases/latest/download, so publishing the release switches the database, its
 signatures and the packages at once. Before any change the publisher verifies what it publishes
-and the previous live set it carries. It builds the release as a draft, reads every asset back by
-its ID, and only then publishes it as latest. A rerun that finds live-<R> already published,
+and the previous live set it carries, which must be live-N, the set the caller's gate verified
+(--previous N), or none at all (--first). It builds the release as a draft, reads every asset
+back by its ID, and only then publishes it as latest. A rerun that finds live-<R> already published,
 latest and byte-identical resumes with the checks after publication. EXIT_CODES lists the
 exit statuses.
 """
@@ -222,8 +223,9 @@ def published_live(listing: list[dict]) -> dict[int, dict]:
 
 def baseline(args, releases: str, live: dict[int, dict], number: int) -> tuple[int | None, bool]:
     """(P, resume). P is the newest live set below R, None only for the first publication
-    (--first). resume is true when live-R itself is the newest live release; it must then be
-    GitHub's latest, as live-P must be otherwise. Only HTTP 404 confirms that nothing is latest."""
+    (--first). Otherwise P must be --previous, the live set the caller's gate verified (R40).
+    resume is true when live-R itself is the newest live release; it must then be GitHub's
+    latest, as live-P must be otherwise. Only HTTP 404 confirms that nothing is latest."""
     latest = gh("api", f"{releases}/latest", allow=404)
     latest = decode(latest) if latest is not None else None
     newest = max(live, default=None)
@@ -235,9 +237,13 @@ def baseline(args, releases: str, live: dict[int, dict], number: int) -> tuple[i
         if resume:
             raise ValueError(f"live-{number} is the only live release; "
                              "rerun its first publication with --first")
-        raise ValueError("no live release exists; the first publication needs --first")
+        raise ValueError(f"no live release exists, so live-{args.previous} is not the newest; "
+                         "the first publication needs --first")
     if previous is not None and args.first:
         raise ValueError(f"live set {previous} exists; --first is only for the first publication")
+    if not args.first and previous != args.previous:
+        raise ValueError(f"the caller verified live-{args.previous}, but the newest live release "
+                         f"below set {number} is live-{previous}: live changed after its check")
     current = live[number] if resume else live.get(previous)
     if current is None:
         if latest is not None:
@@ -536,6 +542,13 @@ def scrub_environment() -> None:
             del os.environ[name]
 
 
+def set_number(text: str) -> int:
+    """--previous: a live set number, decimal without a leading zero."""
+    if not re.fullmatch(r"[1-9][0-9]*", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive set number")
+    return int(text)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="publish-live", description=__doc__.split("\n")[0],
                                      epilog=EXIT_CODES,
@@ -543,9 +556,16 @@ def main() -> int:
     parser.add_argument("--repo", required=True, help="OWNER/NAME")
     parser.add_argument("--keys-dir", type=Path, required=True,
                         help="FINGERPRINT and plasma-fusion-full-arch.asc")
-    parser.add_argument("--first", action="store_true",
-                        help="the first live publication, or a rerun of it; refused once an "
-                        "older live set exists")
+    # The caller's gate decides which live set this one replaces; one of these says which.
+    previous = parser.add_mutually_exclusive_group(required=True)
+    previous.add_argument("--first", action="store_true",
+                          help="the first live publication, or a rerun of it, once the caller has "
+                          "confirmed that no live release exists; refused once an older live "
+                          "set exists")
+    previous.add_argument("--previous", type=set_number, metavar="N",
+                          help="live set N, which the caller's gate verified under "
+                          "arch-repo-publish: refused (exit 2, before any release changes) "
+                          "unless live-N is the newest live release below this set")
     parser.add_argument("outdir", type=Path, help="sign-set.sh --db plasma-fusion-full output")
     args = parser.parse_args()
     scrub_environment()

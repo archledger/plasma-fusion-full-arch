@@ -7,8 +7,9 @@ set -euo pipefail
 #
 # A synthetic set in the new directory OUT: the nine packages, each only a .PKGINFO, and set.json,
 # from tests/fixtures/set-157.json or, when FIXTURE_JSON names one, another manifest written in its
-# form (its packages at pkgrel 157). kwin-fusion pins each Qt module at its built_against version.
-# OUT's parent gets inputs.json, the dispatch inputs that request the set.
+# form (its packages at pkgrel 157). kwin-fusion pins each Qt module at its built_against version,
+# and plasma-fusion depends on plain qt6-declarative, as the real set 103 does. OUT's parent gets
+# inputs.json, the dispatch inputs that request the set.
 
 python - "$@" <<'PY'
 import hashlib
@@ -80,6 +81,9 @@ with tempfile.TemporaryDirectory() as work:
             if mutation == "unpinned-qt":
                 qt = [pin for pin in qt if not pin.startswith("qt6-tools=")]
             fields += [("depend", pin) for pin in qt]
+        if name == "plasma-fusion":
+            # As in the real set 103: a plain Qt dependency beside the pins (ruling R39).
+            fields.append(("depend", "qt6-declarative"))
         if name == "plasma-fusion-style" and mutation == "unresolvable":
             fields.append(("depend", "libgone.so=1-64"))  # in no repository
         if name == "plasma-fusion-full":

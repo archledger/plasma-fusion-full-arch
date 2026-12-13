@@ -446,14 +446,15 @@ run_publish() {
   fi
 }
 
-# run_injected EXPECTED WHY MODE OUTDIR: publish OUTDIR with inject.py's failure MODE.
+# run_injected EXPECTED WHY MODE OUTDIR [OPTION...]: publish OUTDIR with inject.py's failure MODE.
 run_injected() {
   check_fakes
   local expected=$1 why=$2 mode=$3 out=$4 status=0
+  shift 4
   : >"$GH_LOG"
   : >"$CURL_LOG"
   PYTHONPATH="$PWD" python -P "$work/inject.py" "$mode" --repo example/arch --keys-dir "$keys" \
-    "$out" >"$work/output" 2>&1 || status=$?
+    "$@" "$out" >"$work/output" 2>&1 || status=$?
   if [ "$status" != "$expected" ] || ! grep -Fq -- "$why" "$work/output"; then
     cat "$work/output" >&2
     echo "$mode: expected exit $expected with \"$why\"; got exit $status" >&2
@@ -606,7 +607,12 @@ check_verifies_what_it_publishes() {
 check_first_publication_needs_flag() {
   reset_state
   seed candidates published prerelease 2026-12-19T00:00:00Z >/dev/null
-  run_publish 2 'needs --first' "$s157"
+  # The caller names the live set its gate verified, or --first, never neither or both.
+  run_publish 2 'one of the arguments --first --previous is required' "$s157"
+  no_gh
+  run_publish 2 'not allowed with argument' "$s157" --first --previous 156
+  no_gh
+  run_publish 2 'needs --first' "$s157" --previous 156
   no_mutations
   test "$(query latest)" = none
   run_publish 0 '' "$s157" --first
@@ -628,18 +634,18 @@ check_first_publication_needs_flag() {
 check_refuses_not_newer() {
   restore_state 157
   # Published, latest and identical, but its first publication needs --first to resume.
-  run_publish 2 'rerun its first publication with --first' "$s157"
+  run_publish 2 'rerun its first publication with --first' "$s157" --previous 156
   no_mutations
   # Another signing of set 157 is not what live-157 holds.
   make_live "$work/s157b" 157
   run_publish 2 'live-157 is published but differs from the signed set' "$work/s157b" --first
   no_mutations
   make_live "$work/s156" 156
-  run_publish 2 'not newer than live set 157' "$work/s156"
+  run_publish 2 'not newer than live set 157' "$work/s156" --previous 157
   no_mutations
   # The highest live number decides, not the release GitHub marks latest.
   seed live-160 published full 2026-12-01T00:00:00Z >/dev/null
-  run_publish 2 'not newer than live set 160' "$s158"
+  run_publish 2 'not newer than live set 160' "$s158" --previous 157
   no_mutations
   test "$(query latest)" = live-157
   echo "  OK check_refuses_not_newer: R must exceed every published live set"
@@ -647,12 +653,12 @@ check_refuses_not_newer() {
 
 check_carries_previous_generation() {
   restore_state 157
-  run_publish 0 '' "$s158"
+  run_publish 0 '' "$s158" --previous 157
   same_assets live-158 "$s158" "$s157"
   test "$(query latest)" = live-158
   cp "$GH_LOG" "$work/publish-158.log"
   save_state 158
-  run_publish 0 '' "$s159"
+  run_publish 0 '' "$s159" --previous 158
   same_assets live-159 "$s159" "$s158"
   if grep -q -- '-157-' <<<"$(query assets live-159)"; then
     echo "live-159 carries set 157" >&2
@@ -701,13 +707,37 @@ PY
       missing) rm "$folder/$pkg.sig" ;;
       duplicate) export DUPLICATE_ASSET=$pkg ;;
     esac 2>>"$work/gpg.log"
-    run_publish 2 "${why[$fault]}" "$s158"
+    run_publish 2 "${why[$fault]}" "$s158" --previous 157
     unset DUPLICATE_ASSET
     no_mutations
     test "$(query latest)" = live-157
   done
   rm -rf "$swap"
   echo "  OK check_carries_previous_generation: P's verified packages and signatures, only P's"
+}
+
+# R40: the live set the caller's gate verified under arch-repo-publish must still be the newest
+# live release below R, or nothing changes (exit 2).
+check_refuses_a_live_set_the_gate_did_not_verify() {
+  restore_state 157
+  local moved='the caller verified live-156, but the newest live release below set 158 is live-157'
+  run_publish 2 "$moved" "$s158" --previous 156
+  no_mutations
+  test "$(query latest)" = live-157
+  # Live moved from 157 to 158 after the gate checked 157: set 159 is not published over it.
+  restore_state 158
+  moved='the caller verified live-157, but the newest live release below set 159 is live-158'
+  run_publish 2 "$moved" "$s159" --previous 157
+  no_mutations
+  test "$(query latest)" = live-158
+  local value
+  for value in 0 -157 0157 157x ''; do
+    run_publish 2 'positive set number' "$s159" --previous "$value"
+    no_gh
+  done
+  run_publish 0 '' "$s159" --previous 158
+  test "$(query latest)" = live-159
+  echo "  OK check_refuses_a_live_set_the_gate_did_not_verify: live-N must still be the newest"
 }
 
 check_publishes_latest_only_after_full_upload() {
@@ -732,13 +762,13 @@ assert len([i for i in reads if max(uploads) < i < edits[0]]) == 9 * 4 + 6, rows
 PY
   local pkg=plasma-fusion-full-0.9.1-158-any.pkg.tar.zst before
   restore_state 157
-  FAIL_UPLOAD=$pkg run_publish 2 '' "$s158"
+  FAIL_UPLOAD=$pkg run_publish 2 '' "$s158" --previous 157
   test "$(query draft live-158)" = true
   test "$(query latest)" = live-157
   if grep -Eq '^(release edit|curl)' "$GH_LOG"; then exit 1; fi
   before=$(query assets live-158)
   test -n "$before"
-  run_publish 0 '' "$s158"
+  run_publish 0 '' "$s158" --previous 157
   if grep -q '^release create' "$GH_LOG"; then exit 1; fi
   test "$(grep -c '^release upload live-158 ' "$GH_LOG")" = 1
   if grep '^release upload ' "$GH_LOG" | tr ' ' '\n' | sed -n 's|.*/||p' |
@@ -751,22 +781,22 @@ PY
   echo "  OK resume: an interrupted upload continues only with the missing assets"
 
   restore_state 157
-  FAIL_EDIT=before run_publish 2 'still a draft' "$s158"
+  FAIL_EDIT=before run_publish 2 'still a draft' "$s158" --previous 157
   test "$(query draft live-158)" = true
   test "$(query latest)" = live-157
-  run_publish 0 '' "$s158"
+  run_publish 0 '' "$s158" --previous 157
   test "$(query latest)" = live-158
   restore_state 157
-  FAIL_EDIT=after run_publish 0 '' "$s158"
+  FAIL_EDIT=after run_publish 0 '' "$s158" --previous 157
   test "$(query latest)" = live-158
   # The edit failed and the release cannot be read: only GitHub's latest can settle it.
   restore_state 157
-  FAIL_EDIT=before FAIL_RELEASE_GET=1 run_publish 6 'state cannot be read' "$s158"
+  FAIL_EDIT=before FAIL_RELEASE_GET=1 run_publish 6 'state cannot be read' "$s158" --previous 157
   test "$(query draft live-158)" = true
   test "$(query latest)" = live-157
   test ! -s "$CURL_LOG"
   restore_state 157
-  FAIL_EDIT=after FAIL_RELEASE_GET=1 run_publish 0 '' "$s158"
+  FAIL_EDIT=after FAIL_RELEASE_GET=1 run_publish 0 '' "$s158" --previous 157
   test "$(query latest)" = live-158
   echo "  OK check_publishes_latest_only_after_full_upload: draft, every asset, then --latest"
 }
@@ -776,50 +806,51 @@ check_refuses_when_draft_assets_differ() {
   for variant in digest no-digest; do
     restore_state 157
     if [ "$variant" = no-digest ]; then export NO_DRAFT_DIGEST=1; fi
-    CORRUPT_UPLOAD=$pkg run_publish 5 "$pkg" "$s158"
+    CORRUPT_UPLOAD=$pkg run_publish 5 "$pkg" "$s158" --previous 157
     test "$(query draft live-158)" = true
     test "$(query latest)" = live-157
     if grep -Eq '^(release edit|curl)' "$GH_LOG"; then exit 1; fi
-    run_publish 5 "$pkg" "$s158"
+    run_publish 5 "$pkg" "$s158" --previous 157
     if grep -Eq '^release (create|upload|edit)|^curl' "$GH_LOG"; then exit 1; fi
     test "$(query draft live-158)" = true
     unset NO_DRAFT_DIGEST
   done
   restore_state 157
-  INCOMPLETE_UPLOAD=$pkg run_publish 5 "draft live-158: $pkg is an incomplete upload" "$s158"
+  INCOMPLETE_UPLOAD=$pkg run_publish 5 "draft live-158: $pkg is an incomplete upload" "$s158" \
+    --previous 157
   test "$(query draft live-158)" = true
   local extra=$work/extra
   mkdir -p "$extra"
   printf 'not part of the set\n' >"$extra/README"
   restore_state 157
   seed live-158 draft full 2026-12-20T00:00:00Z "$extra" >/dev/null
-  run_publish 5 'unexpected' "$s158"
+  run_publish 5 'unexpected' "$s158" --previous 157
   if grep -Eq '^(release |curl)' "$GH_LOG"; then exit 1; fi
   test "$(query draft live-158)" = true
   restore_state 157
   SEED_TITLE='Something else' seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
-  run_publish 5 'title' "$s158"
+  run_publish 5 'title' "$s158" --previous 157
   no_mutations
   test "$(query draft live-158)" = true
   restore_state 157
   SEED_TARGET=feature seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
-  run_publish 5 'target' "$s158"
+  run_publish 5 'target' "$s158" --previous 157
   no_mutations
   test "$(query draft live-158)" = true
   restore_state 157
   seed live-158 draft prerelease 2026-12-20T00:00:00Z >/dev/null
-  run_publish 5 'prerelease' "$s158"
+  run_publish 5 'prerelease' "$s158" --previous 157
   no_mutations
   test "$(query draft live-158)" = true
   restore_state 157
   seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
   seed live-158 draft full 2026-12-20T00:00:01Z >/dev/null
-  run_publish 2 'more than one draft' "$s158"
+  run_publish 2 'more than one draft' "$s158" --previous 157
   no_mutations
   restore_state 157
   SEED_TITLE='Plasma Fusion full profile, set 158' seed live-0158 draft full \
     2026-12-20T00:00:00Z >/dev/null
-  run_publish 2 'another tag' "$s158"
+  run_publish 2 'another tag' "$s158" --previous 157
   no_mutations
   rm -rf "$extra"
   echo "  OK check_refuses_when_draft_assets_differ: exit 5, still a draft, never latest"
@@ -828,7 +859,7 @@ check_refuses_when_draft_assets_differ() {
 check_refuses_inconsistent_baseline() {
   restore_state 158
   set_latest live-157
-  run_publish 2 'latest release is not live-158' "$s159"
+  run_publish 2 'latest release is not live-158' "$s159" --previous 158
   no_mutations
   # Only a confirmed absence (HTTP 404) of a latest release permits the first publication.
   local status
@@ -839,7 +870,7 @@ check_refuses_inconsistent_baseline() {
     test "$(query tags)" = ''
   done
   restore_state 157
-  LIST_FAIL=always run_publish 2 'publish-live: gh api failed' "$s158"
+  LIST_FAIL=always run_publish 2 'publish-live: gh api failed' "$s158" --previous 157
   no_mutations
   test "$(query latest)" = live-157
   # An unreadable listing is not an empty one.
@@ -849,7 +880,7 @@ check_refuses_inconsistent_baseline() {
   test "$(query tags)" = ''
   restore_state 157
   seed live-150 published prerelease 2026-11-01T00:00:00Z >/dev/null
-  run_publish 2 'prerelease' "$s158"
+  run_publish 2 'prerelease' "$s158" --previous 157
   no_mutations
   reset_state
   seed nightly published full 2026-12-01T00:00:00Z --latest >/dev/null
@@ -877,7 +908,7 @@ check_prunes_to_ten() {
   # gh resolves a tag to a draft or a published release, so live-102 is not safe to delete.
   seed live-102 draft full 2026-10-04T00:00:00Z >/dev/null
   save_state prune
-  run_publish 0 'Keeping live-102' "$s113"
+  run_publish 0 'Keeping live-102' "$s113" --previous 112
   test "$(sed -n 's/^release delete \(live-[0-9]*\) .*/\1/p' "$GH_LOG" | LC_ALL=C sort)" = \
     $'live-101\nlive-103'
   test "$(grep -c '^Deleted live-10[13] and its tag$' "$work/output")" = 2
@@ -899,26 +930,26 @@ PY
   # Failures after a verified publication exit 13; the set stays published and latest, and a
   # rerun with the same output resumes the pruning.
   restore_state prune
-  FAIL_DELETE=live-101 run_publish 13 'published and verified: live-113' "$s113"
+  FAIL_DELETE=live-101 run_publish 13 'published and verified: live-113' "$s113" --previous 112
   grep -Fqx 'Deleted live-103 and its tag' "$work/output"
   test "$(query draft live-113)" = false
   test "$(query latest)" = live-113
   if grep -q 'live-103 ' <<<"$(query tags)"; then exit 1; fi
   grep -Fqx 'live-101 published' <<<"$(query tags)"
-  run_publish 0 '' "$s113"
+  run_publish 0 '' "$s113" --previous 112
   if grep -Eq '^release (create|upload|edit)' "$GH_LOG"; then exit 1; fi
   same "$(sed -n 's/^release delete \(live-[0-9]*\) .*/\1/p' "$GH_LOG")" live-101
   restore_state prune
-  LIST_FAIL=after-edit run_publish 13 'published and verified: live-113' "$s113"
+  LIST_FAIL=after-edit run_publish 13 'published and verified: live-113' "$s113" --previous 112
   test "$(query latest)" = live-113
   if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
   restore_state prune
-  EDIT_ADDS_NEWER=live-114 run_publish 13 'published and verified: live-113' "$s113"
+  EDIT_ADDS_NEWER=live-114 run_publish 13 'published and verified: live-113' "$s113" --previous 112
   grep -Fq 'not the newest live release' "$work/output"
   test "$(query latest)" = live-113
   if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
   # A rerun cannot resume past the newer release; the next publication prunes.
-  run_publish 2 'set 113 is not newer than live set 114' "$s113"
+  run_publish 2 'set 113 is not newer than live set 114' "$s113" --previous 112
   no_mutations
   rm -rf "$s112" "$s113"
   echo "  OK check_prunes_to_ten: newest ten by set number; never candidates, drafts or others"
@@ -926,31 +957,33 @@ PY
 
 check_verifies_latest_after_publish() {
   restore_state 157
-  CURL_STALE=99 CURL_STALE_FILE=$s157/set.json run_publish 6 'no automatic rollback' "$s158"
+  CURL_STALE=99 CURL_STALE_FILE=$s157/set.json run_publish 6 'no automatic rollback' "$s158" \
+    --previous 157
   test "$(wc -l <"$CURL_LOG")" = 5
   test "$(query draft live-158)" = false
   test "$(query latest)" = live-158
   if grep -q '^release delete' "$GH_LOG"; then exit 1; fi
   restore_state 157
-  CURL_FAIL=1 run_publish 6 'set 158' "$s158"
+  CURL_FAIL=1 run_publish 6 'set 158' "$s158" --previous 157
   test "$(wc -l <"$CURL_LOG")" = 5
   restore_state 157
-  CURL_STALE=2 CURL_STALE_FILE=$s157/set.json run_publish 0 '' "$s158"
+  CURL_STALE=2 CURL_STALE_FILE=$s157/set.json run_publish 0 '' "$s158" --previous 157
   test "$(wc -l <"$CURL_LOG")" = 3
   # Published, but GitHub's latest release is still another one: no download, exit 6.
   restore_state 157
-  EDIT_NOT_LATEST=1 run_publish 6 "live-158 is not GitHub's latest release" "$s158"
+  EDIT_NOT_LATEST=1 run_publish 6 "live-158 is not GitHub's latest release" "$s158" --previous 157
   test "$(query draft live-158)" = false
   test "$(query latest)" = live-157
   test ! -s "$CURL_LOG"
   # Published, but GitHub's latest release cannot be read: say so, not that it is another one.
   restore_state 157
-  LATEST_FAIL=after-edit run_publish 6 "GitHub's latest release could not be read" "$s158"
+  LATEST_FAIL=after-edit run_publish 6 "GitHub's latest release could not be read" "$s158" \
+    --previous 157
   if grep -Fq "is not GitHub's latest release" "$work/output"; then exit 1; fi
   test "$(query draft live-158)" = false
   test ! -s "$CURL_LOG"
   restore_state 157
-  PUBLISH_LIVE_INTERVAL=ten run_publish 2 'PUBLISH_LIVE_INTERVAL' "$s158"
+  PUBLISH_LIVE_INTERVAL=ten run_publish 2 'PUBLISH_LIVE_INTERVAL' "$s158" --previous 157
   no_gh
   # Without the test override the tries are 10 seconds apart.
   : >"$CURL_LOG"
@@ -993,17 +1026,22 @@ check_resumes_after_publication() {
   test "$(grep -c '^api repos/example/arch/releases/assets/' "$GH_LOG")" = 24
 
   restore_state 157
-  CURL_FAIL=1 run_publish 6 'no automatic rollback' "$s158"
+  CURL_FAIL=1 run_publish 6 'no automatic rollback' "$s158" --previous 157
   save_state published-158
-  run_publish 0 'live-158 is already published' "$s158"
+  run_publish 0 'live-158 is already published' "$s158" --previous 157
   no_release_change
   # set 157's manifest, database, signature, packages and signatures, then all 42 of live-158
   test "$(grep -c '^api repos/example/arch/releases/assets/' "$GH_LOG")" = $((21 + 42))
   test "$(query latest)" = live-158
+  # A rerun names the same verified live set; another is refused before live-158 counts as
+  # published (exit 2, not 6).
+  restore_state published-158
+  run_publish 2 'the caller verified live-156' "$s158" --previous 156
+  no_mutations
 
   restore_state published-158
   set_latest live-157
-  run_publish 2 'live-158 is published but is not the latest release' "$s158"
+  run_publish 2 'live-158 is published but is not the latest release' "$s158" --previous 157
   no_mutations
   local folder pkg=plasma-fusion-style-0.9.1-158-x86_64.pkg.tar.zst
   restore_state published-158
@@ -1016,15 +1054,15 @@ path = Path(sys.argv[1])
 data = path.read_bytes()
 path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
 PY
-  run_publish 2 'live-158 is published but differs from the signed set' "$s158"
+  run_publish 2 'live-158 is published but differs from the signed set' "$s158" --previous 157
   no_mutations
   restore_state published-158
   printf 'not part of the set\n' >"$GH_STATE/assets/$(query id live-158)/README"
-  run_publish 2 'live-158 is published but differs from the signed set' "$s158"
+  run_publish 2 'live-158 is published but differs from the signed set' "$s158" --previous 157
   no_mutations
   restore_state published-158
   seed live-158 draft full 2026-12-20T00:00:00Z >/dev/null
-  run_publish 2 'a draft also claims live-158' "$s158"
+  run_publish 2 'a draft also claims live-158' "$s158" --previous 157
   no_mutations
   restore_state published-158
   run_publish 2 'only for the first publication' "$s158" --first
@@ -1036,7 +1074,7 @@ PY
 check_keeps_secrets_from_children() {
   restore_state 157
   ARCH_REPO_SIGNING_KEY=not-a-key OTHER_SECRET=x GH_ENTERPRISE_TOKEN=y GH_TOKEN=test-gh \
-    GITHUB_TOKEN=test-github FAKE_GH_AUTH=1 run_publish 0 '' "$s158"
+    GITHUB_TOKEN=test-github FAKE_GH_AUTH=1 run_publish 0 '' "$s158" --previous 157
   grep -q '^release edit ' "$GH_LOG"
   test "$(grep -c '^curl ' "$GH_LOG")" = 1
   test "$(query latest)" = live-158
@@ -1050,7 +1088,7 @@ check_maps_failures_by_stage() {
   local verified='publish-live: published and verified: live-158'
   for mode in curl-missing curl-not-executable curl-fork curl-subprocess; do
     restore_state 157
-    run_injected 6 'did not serve set 158 in 5 tries' "$mode" "$s158"
+    run_injected 6 'did not serve set 158 in 5 tries' "$mode" "$s158" --previous 157
     grep -Fqx 'curl start attempts: 5' "$work/output"
     test ! -s "$CURL_LOG"
     test "$(query draft live-158)" = false
@@ -1059,25 +1097,25 @@ check_maps_failures_by_stage() {
   done
   # A try that cannot start counts as one failed try; the next may pass.
   restore_state 157
-  run_injected 0 'Published live-158' curl-flaky "$s158"
+  run_injected 0 'Published live-158' curl-flaky "$s158" --previous 157
   grep -Fqx 'curl start attempts: 2' "$work/output"
   test "$(wc -l <"$CURL_LOG")" = 1
   restore_state 157
-  run_injected 6 "$unverified: RuntimeError: injected" verify "$s158"
+  run_injected 6 "$unverified: RuntimeError: injected" verify "$s158" --previous 157
   test "$(query draft live-158)" = false
   # On the resume path live-R is already published.
   restore_state published-158
-  run_injected 6 "$unverified: RuntimeError: injected" resume "$s158"
+  run_injected 6 "$unverified: RuntimeError: injected" resume "$s158" --previous 157
   if grep -Eq '^(release |curl )' "$GH_LOG"; then exit 1; fi
   restore_state 157
-  run_injected 13 "$verified; RuntimeError: injected" prune "$s158"
+  run_injected 13 "$verified; RuntimeError: injected" prune "$s158" --previous 157
   test "$(query latest)" = live-158
   restore_state 157
-  run_injected 13 "$verified; injected cleanup failure" cleanup "$s158"
+  run_injected 13 "$verified; injected cleanup failure" cleanup "$s158" --previous 157
   test "$(query latest)" = live-158
   # The same unexpected failure while live-158 is still a draft is exit 2.
   restore_state 157
-  run_injected 2 'publish-live: RuntimeError: injected' resume "$s158"
+  run_injected 2 'publish-live: RuntimeError: injected' resume "$s158" --previous 157
   test "$(query draft live-158)" = true
   test "$(query latest)" = live-157
   if grep -Eq '^(release (upload|edit|delete)|curl )' "$GH_LOG"; then exit 1; fi
@@ -1090,13 +1128,15 @@ check_documents_exit_codes() {
   for code in 0 2 5 6 13; do
     grep -Eq "^  $code +[a-z]" "$work/help"
   done
-  echo "  OK check_documents_exit_codes: --help lists 0, 2, 5, 6 and 13"
+  grep -Fq -- '--previous N' "$work/help"
+  echo "  OK check_documents_exit_codes: --help lists 0, 2, 5, 6 and 13, and --previous"
 }
 
 check_verifies_what_it_publishes
 check_first_publication_needs_flag
 check_refuses_not_newer
 check_carries_previous_generation
+check_refuses_a_live_set_the_gate_did_not_verify
 check_publishes_latest_only_after_full_upload
 check_refuses_when_draft_assets_differ
 check_refuses_inconsistent_baseline

@@ -89,10 +89,12 @@ asset before recovery. Package assets without a verified archived manifest are l
 
 ### Publishing a live set
 
-`bin/publish-live.sh --repo OWNER/NAME --keys-dir DIR [--first] OUTDIR` publishes the output of
-`sign-set.sh --db plasma-fusion-full` as the release `live-<R>`, titled `Plasma Fusion full
-profile, set <R>`, with notes naming the sources, Qt, Plasma and the series bounds. Before it
-changes anything it checks:
+`bin/publish-live.sh --repo OWNER/NAME --keys-dir DIR (--first | --previous N) OUTDIR` publishes
+the output of `sign-set.sh --db plasma-fusion-full` as the release `live-<R>`, titled `Plasma
+Fusion full profile, set <R>`, with notes naming the sources, Qt, Plasma and the series bounds.
+The caller names the live set its gate verified under `arch-repo-publish`, `--previous N`, or
+says with `--first` that it confirmed no live release exists; it must give one of them. Before
+it changes anything the publisher checks:
 
 - OUTDIR holds exactly the set's packages and their `.sig` files, `plasma-fusion-full.db`,
   `.db.sig`, `.files`, `.files.sig` and `set.json`. The set is a repository-key set; a candidate
@@ -102,8 +104,9 @@ changes anything it checks:
   pins, which `plasma-fusion-full-arch.asc` in DIR must be. Expired, revoked, bad or extra
   signatures fail.
 - R is greater than every published `live-<N>`, and the newest of them, P, is GitHub's latest
-  release. Without a live release only `--first` publishes, and only when no other release is
-  latest. A `live-<N>` prerelease stops it.
+  release. P is N from `--previous N`: when live has moved on since the caller's gate checked
+  it, nothing is published (exit 2). Without a live release only `--first` publishes, and only
+  when no other release is latest. A `live-<N>` prerelease stops it.
 - P's `set.json` describes set P, and P's signed database lists exactly its packages. Each of
   P's packages has that digest and a good signature.
 
@@ -167,7 +170,8 @@ it.
   release appeared. If gh deleted a release but not its tag, the tag stays for a maintainer.
   When a newer live release `live-<N>` caused it, a rerun cannot resume `live-<R>`: it exits 2
   with "set R is not newer than live set N". The next publication prunes instead.
-- After exit 6 or 13, rerun with the same signed output (and `--first` for the first set).
+- After exit 6 or 13, rerun with the same signed output and the same `--previous N` (or
+  `--first` for the first set).
   When `live-<R>` is published, GitHub's latest release, and every asset read back by its ID
   equals the expected list, the publisher repeats the download check and pruning. A published
   `live-<R>` that is not latest, differs in any asset, or has a draft claiming its tag exits 2.
@@ -318,8 +322,10 @@ imports the key. The key's variable is already out of the environment of every p
 
 - LIVE holds exactly those three files. The database signature is one good signature by the key
   `FINGERPRINT` pins, and `plasma-fusion-full-arch.asc` must be that key. The database lists
-  exactly the manifest's files, digests, names and versions, and each dependency on a Qt module
-  is the exact pin at the manifest's `built_against` version.
+  exactly the manifest's files, digests, names and versions. Each versioned dependency on a Qt
+  module is the exact pin at the manifest's `built_against` version, and each module is pinned
+  that way by at least one package. A plain dependency on a Qt module is accepted: no Qt move can
+  break it.
 - A rebuild: this run's request binds the set (`BUILD_INPUTS`, `SET`, `GITHUB_REPOSITORY` and
   `GITHUB_RUN_ID`). `live_set` is LIVE's set number, and the set number is higher. The three
   sources, both tags, the fork's and Plasma Fusion's `pkgver` and the Plasma series equal live's.
@@ -359,10 +365,15 @@ other publication changes live in between. A rebuild has passed `verify-set` (pr
    - Last, it reads live again, requires the same release and bytes, and writes LIVE.
 
    A probe error refuses. A record that the rebuild refreshes on the way is allowed, but it is
-   never the reason for a rebuild.
+   never the reason for a rebuild. The probes and the owner-tag fetch run as root in this signing
+   job, without the key in their environment. The job already installs its tools as root from
+   the same Arch mirrors, so they add no new trust, and a separate job would release
+   `arch-repo-publish` between the check and the signing.
 2. `sign-set.sh --live-baseline` verifies LIVE again and signs.
-3. `publish-live.sh` publishes `live-<R>`. The step summary says what its exit code means. Exit
-   6 or 13 means live may have changed, so neither is reported as a refusal.
+3. `publish-live.sh --previous P` publishes `live-<R>`, P being the set in LIVE, so a live set
+   changed by hand since the check is refused before any release changes. The step summary says
+   what its exit code means. Exit 6 or 13 means live may have changed, so neither is reported as
+   a refusal.
 
 Neither the dispatch nor `verify-set`'s success decides whether a rebuild reaches live. A live
 set that changed after `verify-set` ran is refused here, before the key is read.
