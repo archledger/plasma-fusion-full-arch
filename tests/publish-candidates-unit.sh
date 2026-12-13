@@ -171,7 +171,8 @@ deleted_ids() {
 
 one=$work/previous
 two=$work/next
-make_output "$one" 157 throwaway
+bash tests/make-fixture-set.sh "$work/trial-input" 157 throwaway
+bash bin/sign-set.sh --db "$db" --throwaway --keys-dir "$work/keys" "$work/trial-input" "$one"
 run_publish 0 "$one"
 test -s "$FAKE_RELEASE/set-157.db"
 test -s "$FAKE_RELEASE/set-157.json"
@@ -205,6 +206,7 @@ no_mutations
 echo "  OK byte-identical mutable aliases are not clobbered"
 restored=plasma-fusion-navigation-0.9.1-157-x86_64.pkg.tar.zst
 printf 'restored with different bytes\n' >"$FAKE_RELEASE/$restored"
+printf fixture >"$FAKE_RELEASE/$restored.sig"
 conflict=plasma-fusion-copytext-0.9.1-157-x86_64.pkg.tar.zst
 python - "$FAKE_RELEASE/set-157.json" "$work/alternate-157.json" "$conflict" <<'PY'
 import json
@@ -277,6 +279,34 @@ PY
   echo "  OK check_signed_artifact_record: pinned signature and all bindings before gh"
 }
 check_signed_artifact_record
+for alias in "current-$db.json" "$db.db" "$db.files.sig" "$other.db"; do
+  : >"$GH_LOG"
+  DUPLICATE_ARCHIVE=$alias run_publish 4 "$two" "$alias"
+  no_mutations
+done
+echo "  OK duplicate control aliases fail before mutation"
+
+for asset in set-157.json set-157.db trial-key-157.asc bad-key other-key other-target; do
+  copy=$work/uncertain
+  cp -R "$FAKE_RELEASE" "$copy"
+  case $asset in
+    bad-key)
+      printf 'partial' >"$copy/trial-key-157.asc"
+      FAKE_RELEASE=$copy run_publish 0 "$two" ;;
+    other-key)
+      cp "$work/keys/plasma-fusion-full-arch.asc" "$copy/trial-key-157.asc"
+      FAKE_RELEASE=$copy run_publish 0 "$two" ;;
+    other-target)
+      sed -i 's/"target": "testing"/"target": "extra"/' "$copy/set-157.json"
+      FAKE_RELEASE=$copy run_publish 0 "$two" ;;
+    *) FAKE_RELEASE=$copy DUPLICATE_ARCHIVE=$asset run_publish 0 "$two" ;;
+  esac
+  test -s "$copy/${first##*/}"
+  test -s "$copy/${first##*/}.sig"
+  rm -rf "$copy"
+done
+echo "  OK incomplete, ambiguous and unrelated trial evidence preserves packages"
+
 : >"$GH_LOG"
 BAD_ID=$bad_id run_publish 0 "$two"
 python - "$GH_LOG" "$FAKE_RELEASE" "$two" "$db" <<'PY'
@@ -557,26 +587,34 @@ for name in artifact-161.json artifact-161.json.sig set-161.json set-161.db; do
 done
 echo "  OK duplicate signed archive names preserve the corresponding packages"
 
-for fault in other-current missing-current incomplete-key; do
+bash tests/make-fixture-set.sh "$work/input-156" 156 throwaway
+bash bin/sign-set.sh --db "$db" --throwaway --keys-dir "$work/keys" \
+  "$work/input-156" "$work/signed-156"
+for fault in other-current missing-current incomplete-key eligible; do
   (
     export FAKE_RELEASE=$work/foreign FAKE_STARTERS=$work/foreign-starters
     cp -R "$work/remote" "$FAKE_RELEASE"
     cp -R "$work/starters" "$FAKE_STARTERS"
-    sed 's/"signing": "repo"/"signing": "throwaway"/' "$old_beta/set.json" \
-      >"$FAKE_RELEASE/set-156.json"
-    printf fixture >"$FAKE_RELEASE/trial-key-156.asc"
+    cp "$work/signed-156/set.json" "$FAKE_RELEASE/set-156.json"
+    cp "$work/signed-156/$db.db" "$FAKE_RELEASE/set-156.db"
+    cp "$work/signed-156"/{trial-key-156.asc,"$old_beta_pkg","$old_beta_pkg.sig"} "$FAKE_RELEASE/"
     if [[ $fault == other-current ]]; then
       sed 's/"target": "testing"/"target": "kde-unstable"/' "$FAKE_RELEASE/set-156.json" \
         >"$FAKE_RELEASE/current-$other.json"
     elif [[ $fault == missing-current ]]; then
-      cp "$old_beta/$db.db" "$FAKE_RELEASE/$other.db"
+      cp "$work/signed-156/$db.db" "$FAKE_RELEASE/$other.db"
       rm "$FAKE_RELEASE/current-$other.json"
-    else
+    elif [[ $fault == incomplete-key ]]; then
       touch "$FAKE_STARTERS/trial-key-156.asc"
     fi
     run_publish 0 "$six"
-    test -s "$FAKE_RELEASE/$old_beta_pkg"
-    test -s "$FAKE_RELEASE/$old_beta_pkg.sig"
+    if [[ $fault == eligible ]]; then
+      test ! -e "$FAKE_RELEASE/$old_beta_pkg"
+      test ! -e "$FAKE_RELEASE/$old_beta_pkg.sig"
+    else
+      test -s "$FAKE_RELEASE/$old_beta_pkg"
+      test -s "$FAKE_RELEASE/$old_beta_pkg.sig"
+    fi
     rm -rf "$FAKE_RELEASE" "$FAKE_STARTERS"
   )
 done

@@ -61,10 +61,15 @@ only when their uploaded digests match the retained manifests for that database.
 the matching package's signature first and leaves replacements and unpaired signatures for
 maintainer review. Before pruning a repository-signed set, the publisher verifies its signed
 record against the archived manifest, database and remaining package signature digests.
-Each snapshot, record and record signature must have a unique name in the release inventory.
-Without that proof it keeps the packages. It protects the other database's current set and
-keeps trial packages if the trial key is incomplete or missing, or the other database has
-lost its `current` pointer.
+Each signed snapshot, record and record signature must have a unique name in the inventory.
+Duplicate control aliases stop publication before the publisher changes any assets.
+
+For a throwaway set the publisher requires a unique trial key and database snapshot. Every
+listed manifest for that set must agree on the package, exact target and digest. Before
+deleting a matching package it downloads the package, checks the signature embedded in the
+archived database with the trial key and compares any remaining detached signature. This
+checks consistency, not eligibility for promotion. It keeps packages it cannot verify, the
+other database's active set and any trial packages if that database has lost `current`.
 The snapshots, records and trial keys stay available.
 
 ### Recovering a partial candidates upload

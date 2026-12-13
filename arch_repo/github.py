@@ -3,6 +3,7 @@
 """Mutations for the candidates release and keyed issues."""
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -14,7 +15,9 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .manifest import DB_BETA, DB_CANDIDATES, Manifest, candidate_db, load, no_repeated_keys
+from .manifest import (
+    DB_BETA, DB_CANDIDATES, Manifest, Package, candidate_db, load, no_repeated_keys,
+)
 from .publish import REPO, artifact_record, digest, files, regular, text
 
 
@@ -103,6 +106,45 @@ def verify_record(keys: Path, record: Path, signature: Path) -> None:
             result = subprocess.run([*gpg, *args], env={"GNUPGHOME": home}, capture_output=True)
             if result.returncode:
                 raise ValueError(f"{record.name}: invalid repository key or signature")
+
+
+def trial_package_matches(releases: str, remote: dict, number: int, pkg: Package) -> bool:
+    # The database alias has moved, and an interrupted cleanup may already
+    # have removed the detached signature. repo-add embeds it in the snapshot.
+    try:
+        key = release_bytes(releases, remote[f"trial-key-{number}.asc"])
+        database = release_bytes(releases, remote[f"set-{number}.db"])
+        desc = subprocess.run(
+            ["bsdtar", "-xOf", "-", f"{pkg.name}-{pkg.version}/desc"],
+            input=database, capture_output=True, check=True, env={},
+        ).stdout
+        if (re.findall(rb"^%FILENAME%\n([^\n]+)$", desc, re.MULTILINE) != [pkg.file.encode()]
+                or re.findall(rb"^%SHA256SUM%\n([^\n]+)$", desc, re.MULTILINE)
+                != [pkg.sha256.encode()]):
+            return False
+        encoded, = re.findall(rb"^%PGPSIG%\n([^\n]+)$", desc, re.MULTILINE)
+        signature = base64.b64decode(encoded, validate=True)
+        if f"{pkg.file}.sig" in remote:
+            if signature != release_bytes(releases, remote[f"{pkg.file}.sig"]):
+                return False
+        with TemporaryDirectory(prefix="verify-trial-") as home:
+            def gpg(*options, data):
+                return subprocess.run(
+                    ["gpg", "--no-options", "--batch", "--no-autostart", "--no-auto-key-retrieve",
+                     *options], input=data, capture_output=True, check=True,
+                    env={"GNUPGHOME": home},
+                ).stdout
+
+            listing = gpg("--with-colons", "--show-keys", data=key)
+            if re.findall(rb"^(pub|sec|sub|ssb):", listing, re.MULTILINE) != [b"pub"]:
+                return False
+            gpg("--import", data=key)
+            detached = Path(home) / "package.sig"
+            detached.write_bytes(signature)
+            gpg("--verify", str(detached), "-", data=release_bytes(releases, remote[pkg.file]))
+            return True
+    except (KeyError, ValueError, subprocess.CalledProcessError):
+        return False
 
 
 def may_prune(args, releases: str, remote: dict, asset: dict, old: Manifest) -> bool:
@@ -197,11 +239,18 @@ def candidates(args) -> None:
     assets = f"{releases}/{release_id}/assets?per_page=100"
     inventory = list(pages(assets))
     name_counts = Counter(asset["name"] for asset in inventory)
+    for lane in (DB_CANDIDATES, DB_BETA):
+        for alias in (f"current-{lane}.json", f"{lane}.db", f"{lane}.db.sig",
+                      f"{lane}.files", f"{lane}.files.sig"):
+            if name_counts[alias] > 1:
+                raise Collision(f"{alias}: duplicate control asset")
     remote = {asset["name"]: asset for asset in inventory}
 
     current_name = f"current-{db}.json"
     current_set = 0
     old_packages: dict[str, set[str]] = {}
+    trial_packages: dict[str, tuple[Manifest, Package]] = {}
+    claims = Counter()
     if current_name in remote:
         old = release_manifest(releases, remote[current_name])
         if old is not None:
@@ -244,14 +293,19 @@ def candidates(args) -> None:
                 if old.signing == "repo":
                     record_name = f"artifact-{old.set}.json"
                     archive = (name, f"set-{old.set}.db", record_name, f"{record_name}.sig")
-                    if any(name_counts[item] != 1 for item in archive):
-                        print(f"Keeping set {old.set}: ambiguous archive", file=sys.stderr)
-                        continue
+                else:
+                    archive = (f"set-{old.set}.db", f"trial-key-{old.set}.asc")
+                if any(name_counts[item] != 1 for item in archive):
+                    print(f"Keeping set {old.set}: ambiguous archive", file=sys.stderr)
+                    continue
                 if not may_prune(args, releases, remote, asset, old):
                     print(f"Keeping set {old.set}: unverified archive", file=sys.stderr)
                     continue
                 for package in old.packages:
                     old_packages.setdefault(package.file, set()).add(package.sha256)
+                    if old.signing == "throwaway":
+                        trial_packages[package.file] = (old, package)
+                        claims[package.file, old.target] += 1
     if manifest.set < latest:
         raise ValueError(f"cannot publish set {manifest.set}: {db} has newer set {latest}")
 
@@ -323,6 +377,16 @@ def candidates(args) -> None:
         except ValueError:
             print(f"Keeping {name} and any signature: invalid release asset ID", file=sys.stderr)
             continue
+        if name in trial_packages:
+            # One matching duplicate is not authority. Every listed trial
+            # manifest for R must agree on the target, filename and hash.
+            source, pkg = trial_packages[name]
+            if claims[name, source.target] != name_counts[f"set-{source.set}.json"]:
+                print(f"Keeping {name}: ambiguous trial snapshot", file=sys.stderr)
+                continue
+            if not trial_package_matches(releases, remote, source.set, pkg):
+                print(f"Keeping {name}: unverified trial signature", file=sys.stderr)
+                continue
         # Keep the matching package as authority for a retry if deleting its signature fails.
         if signature_id is not None:
             gh("api", f"{releases}/assets/{signature_id}", "--method", "DELETE")
