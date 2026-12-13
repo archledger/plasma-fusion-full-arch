@@ -26,7 +26,8 @@ loaded state with dataclasses.replace.
     discovery_floor                   null or "X.Y.Z.pfN"
     pf_release                        {"repo", "commit", "tag"}
     runs                              [{"title", "status", "conclusion", "created_at",
-                                        "number", "attempt"}, ...]
+                                        "updated_at", "number", "attempt"}, ...], one per
+                                        attempt of a run
     recipes_ref                       "<commit>"
     open_reports                      ["<key>", ...]
 
@@ -46,8 +47,10 @@ Every value has its type, never another that reads alike:
 - VERSION and discovery_floor are versions ([epoch:]pkgver[-pkgrel]), NAME a package name.
 - A status's state is error, failure, pending or success, the states GitHub's API documents.
   Its description and target_url are text or null.
-- A run's status and conclusion are among those the REST API's runs filter lists. Only a
-  completed run has a conclusion, and a completed one always does.
+- A run's status and conclusion are among those the REST API's runs filter lists, and its
+  conclusion may also be startup_failure. A run has a conclusion exactly when it is completed.
+  It is updated (completed, when it is) no earlier than it was created, and each run number and
+  attempt is given once.
 - Times are like now. Text (a reason, context, title, report key) is never empty.
 
 Any other key, a missing one, a key given twice or a value of another type is a ValueError.
@@ -212,8 +215,11 @@ def _set_key(key: str) -> int:
 def _record(fields: dict, make):
     """An object with exactly FIELDS, each read by its reader, made into MAKE(**values)."""
     def reader(entry):
-        _check(isinstance(entry, dict) and set(entry) == set(fields), entry,
-               f"an object of exactly {list(fields)}")
+        _check(isinstance(entry, dict), entry, f"an object of exactly {list(fields)}")
+        missing, others = sorted(set(fields) - set(entry)), sorted(set(entry) - set(fields))
+        if missing or others:
+            raise ValueError(f"{entry!r} is not an object of exactly {list(fields)}: missing "
+                             f"{missing}, not fields {others}")
         return make(**{key: _named(key, read, entry[key]) for key, read in fields.items()})
     return reader
 
@@ -224,20 +230,34 @@ def _resolution(value) -> Resolution:
 
 def _run(**values) -> Run:
     if (values["status"] == "completed") != (values["conclusion"] is not None):
-        raise ValueError(f"a {values['status']} run with conclusion {values['conclusion']!r}: "
-                         "only a completed run has one")
+        raise ValueError(f"a run has a conclusion exactly when it is completed: this one is "
+                         f"{values['status']} with conclusion {values['conclusion']!r}")
+    if _time(values["updated_at"]) < _time(values["created_at"]):
+        raise ValueError(f"updated at {values['updated_at']}, before it was created at "
+                         f"{values['created_at']}")
     return Run(**values)
 
 
-def _keyed(read, key: tuple[str, ...], value: str):
+def _runs(entries) -> list:
+    """Attempts of build.yml runs, each run number and attempt once."""
+    runs = _list_of(_record(_RUN, _run))(entries)
+    seen = set()
+    for i, run in enumerate(runs):
+        if (run.number, run.attempt) in seen:
+            raise ValueError(f"[{i}]: run {run.number} attempt {run.attempt} twice")
+        seen.add((run.number, run.attempt))
+    return runs
+
+
+def _keyed(read, key: tuple[str, ...], value: str, twice: str):
     """A list of objects into a map by the fields KEY, the rest of each read as VALUE; a key
-    given twice is refused."""
+    given twice is refused, TWICE saying why."""
     def reader(entries) -> dict:
         out = {}
         for i, entry in enumerate(_list_of(read)(entries)):
             k = tuple(entry.pop(name) for name in key)
             if k in out:
-                raise ValueError(f"[{i}]: {k} twice: give only the newest")
+                raise ValueError(f"[{i}]: {k} twice: {twice}")
             out[k] = value(**entry)
         return out
     return reader
@@ -257,17 +277,19 @@ def _records_file(name) -> list:
 
 
 GITHUB_STATUS_STATES = ("error", "failure", "pending", "success")
-# A workflow run's status and conclusion, as the REST API's runs filter lists them.
+# A workflow run's status and conclusion, as the REST API's runs filter lists them
+# (components.parameters.workflow-run-status), and startup_failure, which the run's check suite
+# also gives (components.schemas.check-suite conclusion; REST API description 1.1.4).
 RUN_STATUSES = ("queued", "in_progress", "completed", "requested", "waiting", "pending")
 RUN_CONCLUSIONS = ("success", "failure", "neutral", "cancelled", "skipped", "timed_out",
-                   "action_required", "stale")
+                   "action_required", "stale", "startup_failure")
 _STATUS = {"repo": _repo, "commit": _commit, "context": _text,
            "state": _one_of(GITHUB_STATUS_STATES), "description": _optional(_str),
            "target_url": _optional(_str), "created_at": _time_text}
 _TAG = {"repo": _repo, "tag": _tag, "commit": _commit, "ok": _flag, "reason": _text}
 _RUN = {"title": _text, "status": _one_of(RUN_STATUSES),
         "conclusion": _optional(_one_of(RUN_CONCLUSIONS)), "created_at": _time_text,
-        "number": _count, "attempt": _count}
+        "updated_at": _time_text, "number": _count, "attempt": _count}
 _VERSIONS = _map(lambda name: _check(_NAME.fullmatch(name) is not None, name, "a package name"),
                  _optional(_version))
 _MANIFEST = _optional(lambda spec: manifest_of(spec))
@@ -287,13 +309,15 @@ READERS = {
     "records_table": _map(_commit, _records_file),
     "extra_versions": _VERSIONS,
     "testing_versions": _VERSIONS,
-    "statuses": _keyed(_record(_STATUS, dict), ("repo", "commit", "context"), Status),
-    "tags": _keyed(_record(_TAG, dict), ("repo", "tag", "commit"), TagCheck),
+    "statuses": _keyed(_record(_STATUS, dict), ("repo", "commit", "context"), Status,
+                       "give only the newest"),
+    "tags": _keyed(_record(_TAG, dict), ("repo", "tag", "commit"), TagCheck,
+                   "a tag is checked on its commit once"),
     "branches": _list_of(_record({"name": _text, "commit": _commit, "fork_ci_ok": _flag},
                                  Branch)),
     "discovery_floor": _optional(_version),
     "pf_release": _record({"repo": _repo, "commit": _commit, "tag": _optional(_tag)}, Source),
-    "runs": _list_of(_record(_RUN, _run)),
+    "runs": _runs,
     "recipes_ref": _commit,
     "open_reports": lambda values: set(_list_of(_text)(values)),
 }

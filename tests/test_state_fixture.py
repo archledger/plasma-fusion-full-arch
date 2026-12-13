@@ -75,9 +75,11 @@ def everything() -> dict:
                       "fork_ci_ok": True}],
         "discovery_floor": "6.8.4.pf1",
         "runs": [{"title": "t", "status": "completed", "conclusion": "failure",
-                  "created_at": "2026-12-13T10:00:00Z", "number": 61, "attempt": 2},
+                  "created_at": "2026-12-13T10:00:00Z", "updated_at": "2026-12-13T10:40:00Z",
+                  "number": 61, "attempt": 2},
                  {"title": "u", "status": "queued", "conclusion": None,
-                  "created_at": "2026-12-13T11:00:00Z", "number": 62, "attempt": 1}],
+                  "created_at": "2026-12-13T11:00:00Z", "updated_at": "2026-12-13T11:00:00Z",
+                  "number": 62, "attempt": 1}],
         "open_reports": ["binding-158"],
     }
 
@@ -279,8 +281,10 @@ class FormatTest(unittest.TestCase):
         self.assertEqual((tag.ok, tag.reason), (False, "tag v6.8.5-pf1 not found"))
         self.assertEqual((s.branches[0].name, s.branches[0].fork_ci_ok),
                          ("candidate/6.8.5-pf1", True))
-        self.assertEqual([(r.number, r.attempt, r.status, r.conclusion) for r in s.runs],
-                         [(61, 2, "completed", "failure"), (62, 1, "queued", None)])
+        self.assertEqual([(r.number, r.attempt, r.status, r.conclusion, r.updated_at)
+                          for r in s.runs],
+                         [(61, 2, "completed", "failure", "2026-12-13T10:40:00Z"),
+                          (62, 1, "queued", None, "2026-12-13T11:00:00Z")])
         self.assertEqual(s.open_reports, {"binding-158"})
 
     def test_mistakes_are_refused(self):
@@ -405,6 +409,9 @@ class FormatTest(unittest.TestCase):
             entry("runs", conclusion=None),  # completed without a conclusion
             entry("runs", status="queued"),  # queued with a conclusion
             entry("runs", created_at="2026-12-13"),
+            entry("runs", updated_at="2026-12-13"),
+            entry("runs", updated_at=None),
+            entry("runs", updated_at="2026-12-13T09:59:59Z"),  # before it was created
             entry("runs", number="61"),
             entry("runs", number=True),
             entry("runs", number=0),
@@ -425,6 +432,45 @@ class FormatTest(unittest.TestCase):
                     state_of(data)
                 self.assertTrue(str(caught.exception).startswith(f"{field}: "),
                                 caught.exception)
+
+    def test_runs_are_attempts_with_github_conclusions(self):
+        # Each entry is one attempt of a run: the same number and attempt twice is refused, and
+        # another attempt of the same run is not. startup_failure is a conclusion GitHub gives a
+        # run whose workflow could not start (the check suite's conclusion enum, REST API
+        # description 1.1.4).
+        first = everything()["runs"][0]
+        with self.assertRaises(ValueError) as caught:
+            state_of(changed("runs", [first, first | {"title": "t2"}])[1])
+        self.assertTrue(str(caught.exception).startswith("runs: "), caught.exception)
+        self.assertIn("run 61 attempt 2 twice", str(caught.exception))
+        s = state_of(changed("runs", [first, first | {"attempt": 3}])[1])
+        self.assertEqual([(r.number, r.attempt) for r in s.runs], [(61, 2), (61, 3)])
+        s = state_of(entry("runs", conclusion="startup_failure")[1])
+        self.assertEqual(s.runs[0].conclusion, "startup_failure")
+
+    def test_refusals_say_what_is_wrong(self):
+        def refusal(data) -> str:
+            with self.assertRaises(ValueError) as caught:
+                state_of(data)
+            return str(caught.exception)
+
+        run = everything()["runs"][1]
+        for data in (entry("runs", status="queued")[1],
+                     changed("runs", [run | {"conclusion": "success"}])[1]):
+            self.assertIn("a run has a conclusion exactly when it is completed", refusal(data))
+        self.assertIn("updated_at: ", refusal(entry("runs", updated_at="2026-12-13")[1]))
+        # A record names the key it lacks and the one it does not know.
+        message = refusal(changed("runs", [{k: v for k, v in run.items() if k != "number"}
+                                           | {"numbre": 62}])[1])
+        self.assertIn("missing ['number']", message)
+        self.assertIn("not fields ['numbre']", message)
+        # A tag check has no age: the same tag twice is refused without "newest".
+        tag, status = everything()["tags"][0], everything()["statuses"][0]
+        tags = refusal(changed("tags", [tag, tag])[1])
+        self.assertTrue(tags.startswith("tags: "), tags)
+        self.assertIn("twice", tags)
+        self.assertNotIn("newest", tags)
+        self.assertIn("give only the newest", refusal(changed("statuses", [status, status])[1]))
 
     def test_files_are_read_strictly(self):
         with tempfile.TemporaryDirectory() as tmp:

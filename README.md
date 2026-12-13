@@ -254,6 +254,15 @@ An empty tag, `live_set` or `expect` is written `-`, and an empty `recipes_commi
 does. Other tags at the same commits, a blank `pf_tag` or a rebuild of another live set make
 another request.
 
+The watch does not request a build while a matching run is queued or running. When the newest
+attempt of a matching run ended in anything but success, it waits 6 hours from that end and
+reports the failure (`build-failed-<hash>`). A candidates database holds one set at a time, so a
+candidate run in flight that names both tags holds its database (`[extra]` and testing share
+one): the watch requests nothing else there until it ends, and lists what waits in
+`deferred-<database>`. A run whose name does not parse, such as one from before these names,
+never matches a request, but while in flight it holds the database of the target its second word
+names and stops new builds of its kind and target.
+
 ## Building a set
 
 `build.yml`'s `build` job builds fork CI's Arch image, archledger/kwin's
