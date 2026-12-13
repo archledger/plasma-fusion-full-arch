@@ -14,7 +14,7 @@
 #   credential filters do not match, so only bin/promote.sh's own export -n keeps it from the
 #   checks. Sentinels first on PATH (gh, bash, python, python3, gpg, git, curl, pacman,
 #   pacman-conf, repo-add, bsdtar, vercmp) record any process that saw it, and gpg each key import.
-#   A refusal must leave no key import, no sign-set.sh run and no output.
+#   A refusal must leave no key import, no sign-set.sh run, no output and no publish-args file.
 #
 #   bash tests/promote-unit.sh DIR [CHECK...]
 set -euo pipefail
@@ -81,8 +81,10 @@ for name in sign-set verify-provenance resolve arch-versions; do
 done
 cat >"$tree/bin/sign-set.sh" <<'SH'
 #!/bin/bash
-# promote-unit.sh: records each signing run, then the real sign-set.sh signs.
-printf '%s\n' "$*" >>"$SIGN_LOG"
+# promote-unit.sh: records each signing run and which key variables it got, then the real
+# sign-set.sh signs.
+printf '%s | env:%s%s\n' "$*" "${PRIVATE_FIXTURE:+ PRIVATE_FIXTURE}" \
+  "${ARCH_REPO_SIGNING_KEY:+ ARCH_REPO_SIGNING_KEY}" >>"$SIGN_LOG"
 exec bash "${0%/*}/sign-set.real.sh" "$@"
 SH
 cat >"$tree/bin/verify-provenance.sh" <<'SH'
@@ -102,8 +104,10 @@ exec bash "${0%/*}/resolve.real.sh" "$@"
 SH
 cat >"$tree/bin/arch-versions.sh" <<'SH'
 #!/bin/bash
-# promote-unit.sh: the real probe's answer without DROP_ROW's row, MANGLE_ROW's row malformed.
+# promote-unit.sh: the real probe's answer without DROP_ROW's row, MANGLE_ROW's row malformed,
+# after PROBE_DELAY seconds.
 set -euo pipefail
+if [ -n "${PROBE_DELAY-}" ]; then sleep "$PROBE_DELAY"; fi
 answer=$(bash "${0%/*}/arch-versions.real.sh" "$@")
 while IFS= read -r line; do
   name=${line%% *}
@@ -239,7 +243,11 @@ if args[:2] == ["attestation", "verify"]:
     cert["sourceRepositoryDigest"] = conf["commit"]
     subject = result["statement"]["subject"][0]
     subject["name"] = path.name
-    subject["digest"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    # Only what the build attested: its own digest of each package, whatever the file holds now.
+    if path.name not in conf["digests"]:
+        print("gh: no attestations found", file=sys.stderr)
+        sys.exit(1)
+    subject["digest"]["sha256"] = conf["digests"][path.name]
     show(data)
     sys.exit(0)
 if args[:1] != ["api"]:
@@ -337,6 +345,7 @@ fakes_resolved() {
 }
 
 CHECK=setup
+PUBLISH_ARGS=''
 # verdict EXPECTED REASON STATUS: the run ended as expected and no checking process saw the key.
 # A refusal imported no key, ran no sign-set.sh and wrote no output; a promotion imported the key
 # once, in its one sign-set.sh run, and wrote exactly what publish-live.sh publishes.
@@ -358,12 +367,37 @@ verdict() {
     exit 1
   fi
   if [ "$expected" != 0 ]; then
-    if [ -s "$IMPORTS" ] || [ -s "$SIGN_LOG" ] || [ -e "$L/out" ]; then
+    if [ -s "$IMPORTS" ] || [ -s "$SIGN_LOG" ] || [ -e "$L/out" ] ||
+      [ -e "$L/publish-args" ]; then
       cat "$IMPORTS" "$SIGN_LOG" >&2
-      echo "$CHECK: refused, but a key was imported, sign-set.sh ran or $L/out exists" >&2
+      echo "$CHECK: refused, but a key was imported, sign-set.sh ran, or $L/out or" \
+        "$L/publish-args exists" >&2
       exit 1
     fi
   else
+    # R46: exactly one line, --first or --previous P, as sign-set.sh signed: with --first or
+    # against a live baseline. Nothing unless asked for.
+    if [ -n "$PUBLISH_ARGS" ]; then
+      local line
+      if [ ! -f "$PUBLISH_ARGS" ] || [ -L "$PUBLISH_ARGS" ]; then
+        echo "$CHECK: promoted, but no publish arguments were written" >&2
+        exit 1
+      fi
+      line=$(cat "$PUBLISH_ARGS")
+      local first=no previous=no
+      if [ "$line" = --first ] && grep -q -- ' --first ' "$SIGN_LOG"; then first=yes; fi
+      if [[ $line =~ ^--previous\ [1-9][0-9]*$ ]] && grep -q -- '--live-baseline' "$SIGN_LOG"; then
+        previous=yes
+      fi
+      if [ "$(wc -l <"$PUBLISH_ARGS")" != 1 ] || [ "$first$previous" = nono ]; then
+        cat "$PUBLISH_ARGS" "$SIGN_LOG" >&2
+        echo "$CHECK: the publish arguments are not one line that matches the signing" >&2
+        exit 1
+      fi
+    elif [ -e "$L/publish-args" ]; then
+      echo "$CHECK: publish arguments written though not asked for" >&2
+      exit 1
+    fi
     if [ "$(grep -c -- '--import' "$IMPORTS")" != 1 ] || [ "$(wc -l <"$SIGN_LOG")" != 1 ]; then
       cat "$IMPORTS" "$SIGN_LOG" >&2
       echo "$CHECK: expected one key import in one sign-set.sh run" >&2
@@ -383,22 +417,29 @@ PY
   fi
 }
 
-# promote EXPECTED REASON WORLD AFILE [set=N] [mirror=NAME] [ENV=VALUE...] [-- OPTION...]: run
-# bin/promote.sh for set N (160) of WORLD with the proposed evidence AFILE, [extra] at the mirror
-# NAME (base), as Task 11's promote job would, and judge it (verdict).
+# promote EXPECTED REASON WORLD AFILE [set=N] [mirror=NAME] [publish-args=no] [key-env=default]
+#   [ENV=VALUE...] [-- OPTION...]: run bin/promote.sh for set N (160) of WORLD with the proposed
+# evidence AFILE, [extra] at the mirror NAME (base), as Task 11's promote job would, and judge it
+# (verdict). It asks for --publish-args $L/publish-args unless publish-args=no, and passes the key
+# in PRIVATE_FIXTURE with --key-env, or with key-env=default in ARCH_REPO_SIGNING_KEY without it.
 promote() {
   local expected=$1 reason=$2 world=$3 afile=$4 n=160 mirror=base status=0 envs=() opts=()
+  local key=(PRIVATE_FIXTURE="$private") key_opts=(--key-env PRIVATE_FIXTURE)
+  local publish=(--publish-args "$L/publish-args")
+  PUBLISH_ARGS=$L/publish-args
   shift 4
   while [ $# -gt 0 ]; do
     case $1 in
       --) shift; opts=("$@"); break ;;
       set=*) n=${1#set=} ;;
       mirror=*) mirror=${1#mirror=} ;;
+      publish-args=no) publish=() PUBLISH_ARGS='' ;;
+      key-env=default) key=(ARCH_REPO_SIGNING_KEY="$private") key_opts=() ;;
       *) envs+=("$1") ;;
     esac
     shift
   done
-  rm -rf -- "$L/out"
+  rm -rf -- "$L/out" "$L/publish-args"
   : >"$IMPORTS"
   : >"$LEAKS"
   : >"$GH_LOG"
@@ -406,9 +447,9 @@ promote() {
   : >"$SIGN_LOG"
   : >"$PROV_LOG"
   fakes_resolved
-  env PRIVATE_FIXTURE="$private" GH_STATE="$(wd "$world")" GH_TOKEN=test-token "${envs[@]}" \
+  env "${key[@]}" GH_STATE="$(wd "$world")" GH_TOKEN=test-token "${envs[@]}" \
     PATH="$L/fake:$PATH" bash "$tree/bin/promote.sh" --repo "$repo" --set "$n" \
-    --keys-dir "$keys" --approval "$A/$afile" --key-env PRIVATE_FIXTURE \
+    --keys-dir "$keys" --approval "$A/$afile" "${key_opts[@]}" "${publish[@]}" \
     --server-root "file://$L/mirrors/$mirror" "${opts[@]}" "$L/out" >"$L/log" 2>&1 || status=$?
   verdict "$expected" "$reason" "$status"
 }
@@ -477,6 +518,10 @@ PY
   [ "$(sha256sum "$(wd w0)/artifacts/41/archive.zip" "$(wd w0)/assets/900/set-160.json")" = \
     "$before" ] || { echo "$CHECK: the original artifact changed" >&2; exit 1; }
   grep -q -- "--live-baseline" "$SIGN_LOG" || { echo "$CHECK: not signed over live" >&2; exit 1; }
+  [ "$(cat "$L/publish-args")" = '--previous 157' ] ||
+    { echo "$CHECK: publish arguments are not --previous 157" >&2; exit 1; }
+  grep -q '| env: PRIVATE_FIXTURE$' "$SIGN_LOG" ||
+    { echo "$CHECK: sign-set.sh did not get the key's variable alone" >&2; exit 1; }
   only_artifact 41
   echo "  OK $CHECK: the newest required statuses, in order; set.json otherwise the artifact's"
 }
@@ -535,7 +580,32 @@ check_promote_verifies_the_sets_own_run() {
   world own-run w0
   W edit "$(wd own-run)/attest.json" run=49000000159
   promote 7 'was attested by run 49000000159, this is run 49000000160' own-run w0
-  echo "  OK $CHECK: an attestation from another run, exit 7"
+  # A package substituted after the build, with set.json and the signed record made to match it:
+  # the build attested the original bytes.
+  local style=plasma-fusion-style-0.9.1-160-x86_64.pkg.tar.zst
+  cp -a "$S/c160" "$S/c160-sub"
+  mkdir "$L/substitute"
+  bsdtar -xf "$S/c160-sub/set/$style" -C "$L/substitute"
+  echo '# substituted' >>"$L/substitute/.PKGINFO"
+  bsdtar -C "$L/substitute" --zstd -cf "$S/c160-sub/set/$style" .PKGINFO
+  python - "$S/c160-sub/set" "$style" <<'PY2'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+folder, name = Path(sys.argv[1]), sys.argv[2]
+manifest = json.loads((folder / "set.json").read_text())
+package = next(p for p in manifest["packages"] if p["file"] == name)
+package["sha256"] = hashlib.sha256((folder / name).read_bytes()).hexdigest()
+(folder / "set.json").write_text(json.dumps(manifest) + "\n")
+PY2
+  world substituted w0
+  W candidate "$(wd substituted)" "$S/c160-sub" "$fpr" "attest-from=$S/c160"
+  promote 7 "provenance is not verified: $style's digest" substituted w0
+  grep -Fq "differs from its attestation's" "$L/log" ||
+    { echo "$CHECK: not refused by the attested digest" >&2; exit 1; }
+  echo "  OK $CHECK: an attestation from another run, a package substituted after the build"
 }
 
 check_promote_takes_packages_from_the_build_artifact() {
@@ -562,6 +632,14 @@ check_promote_refuses_an_expired_artifact() {
   W edit "$(wd expired)/artifacts/41/meta.json" expired=true
   promote 10 'artifact 41 of set 160 has expired' expired w0
   only_artifact 41
+  # "Expired" about another artifact or name proves nothing about 41: exit 7, not 10.
+  world expired-id two-ids
+  W edit "$(wd expired-id)/artifacts/41/meta.json" expired=true id=42
+  promote 7 'artifact 41 is not the upload the signed record binds' expired-id w0
+  world expired-name two-ids
+  W edit "$(wd expired-name)/artifacts/41/meta.json" expired=true 'name="set-161"'
+  promote 7 'artifact 41 is not the upload the signed record binds' expired-name w0
+  only_artifact 41
   world gone two-ids
   rm "$(wd gone)/artifacts/41/meta.json"
   promote 10 'artifact 41 of set 160 is gone' gone w0
@@ -570,7 +648,7 @@ check_promote_refuses_an_expired_artifact() {
   rm "$(wd gone-zip)/artifacts/41/archive.zip"
   promote 10 'artifact 41 of set 160 is gone' gone-zip w0
   only_artifact 41
-  echo "  OK $CHECK: 41 expired, gone or its archive gone (42 available): exit 10"
+  echo "  OK $CHECK: 41 expired, gone or its archive gone (42 available): exit 10; not 41: 7"
 }
 
 check_promote_refuses_an_artifact_manifest_mismatch() {
@@ -692,13 +770,25 @@ listing.insert(0, listing.pop())  # the oldest, an Arch failure, first
 open(path, "w").write(json.dumps(listing))
 PY2
   promote 11 "the $ARCH on $KW@$K2 statuses are not listed newest first" st-order w0
+  # The status API failing.
+  world st-api w0
+  printf '%s\n' "repos/$KW/commits/$K2/statuses\\?per_page=100 500" >"$(wd st-api)/fail"
+  promote 11 'gh api failed' st-api w0
+  # A status that turns 90 days old while the set is checked: its age is taken right before the
+  # statuses are read. The probe shim waits 6 s; the Fedora status is 90 days less 3 s old as the
+  # run starts.
+  world st-turns w0
+  W restatus "$(wd st-turns)" "$KW" "$K2" "$FED" \
+    "created_at=\"$(date -u -d "@$(($(date +%s) - 90 * 86400 + 3))" +%Y-%m-%dT%H:%M:%SZ)\""
+  W afile "$(wd st-turns)" "$A/st-turns" "$KW@$K2@$ARCH" "$KW@$K2@$FED"
+  promote 11 "is 90 days old or older" st-turns st-turns PROBE_DELAY=6
   # 89 days still approves.
   world st-89 w0
   W restatus "$(wd st-89)" "$KW" "$K2" "$FED" \
     "created_at=\"$(date -u -d '-89 days' +%Y-%m-%dT%H:%M:%SZ)\""
   W afile "$(wd st-89)" "$A/st-89" "$KW@$K2@$ARCH" "$KW@$K2@$FED"
   promote 0 '' st-89 st-89
-  echo "  OK $CHECK: missing, failed, another set, changed URL or time, future, 90 days: exit 11"
+  echo "  OK $CHECK: missing, failed, another set, changed URL or time, future, 90 days, API: 11"
 }
 
 check_promote_requires_signed_artifact_identity() {
@@ -894,10 +984,25 @@ check_promote_requires_complete_approval() {
   W status "$(wd first)" "$PF" "$R2" "$FED" success passed
   keys_all=("$KW@$K2@$ARCH" "$KW@$K2@$FED" "$PF@$P2@$ARCH" "$PF@$P2@$FED" "$PF@$R2@$ARCH")
   W afile "$(wd first)" "$A/first" "${keys_all[@]}"
-  promote 2 'the first promotion needs the owner' first first
-  promote 2 'the first promotion needs the owner' first first -- --first-promote 159
+  # R45: the owner's selection is approval evidence: missing or another set exits 11.
+  promote 11 'the first promotion needs the owner' first first
+  promote 11 'the first promotion needs the owner' first first -- --first-promote 159
   promote 0 '' first first -- --first-promote 160
   grep -q -- '--first ' "$SIGN_LOG" || { echo "$CHECK: not signed as the first" >&2; exit 1; }
+  [ "$(cat "$L/publish-args")" = --first ] ||
+    { echo "$CHECK: publish arguments are not --first" >&2; exit 1; }
+  # Absence of live that cannot be confirmed is no approval error: exit 2. The listing or
+  # releases/latest fails, before the checks or at the re-read after them.
+  world first-nolist first
+  printf '%s\n' "repos/$repo/releases\\?per_page=100 500" >"$(wd first-nolist)/fail"
+  promote 2 'gh api failed' first-nolist first -- --first-promote 160
+  world first-nolatest first
+  printf '%s\n' "repos/$repo/releases/latest 500" >"$(wd first-nolatest)/fail"
+  promote 2 'gh api failed' first-nolatest first -- --first-promote 160
+  for k in first-nolist first-nolatest; do
+    promote 2 'gh api failed' first first "GH_STATE_LATER=$(wd "$k")" -- --first-promote 160
+    grep -q '/statuses' "$GH_LOG" || { echo "$CHECK: $k failed before the re-read" >&2; exit 1; }
+  done
   echo '[]' >"$A/empty"
   promote 11 'empty' first empty -- --first-promote 160
   for i in 0 1 2 3 4; do
@@ -916,7 +1021,7 @@ check_promote_requires_complete_approval() {
   promote 2 "another release is GitHub's latest" first-latest first -- --first-promote 160
   world first-live first
   W live "$(wd first-live)" 157 "$S/l157"
-  promote 2 'live set 157 exists' first-live first -- --first-promote 160
+  promote 11 'live set 157 exists' first-live first -- --first-promote 160
   # Changed recipes only: Arch on the recipes commit and (R43) on the fork commit.
   W set "$S/r160" 160 "recipes_commit=$R2"
   world recipes
@@ -1055,12 +1160,13 @@ check_promote_promotes_for_stale_live_records() {
 
 check_promote_checks_the_image_at_the_build_commit() {
   CHECK=${FUNCNAME[0]}
-  local pin
-  # image.ref has moved on since the build: the build commit's pin still decides.
-  pin=$(cat "$tree/image.ref")
+  # image.ref has moved on since the build: the build commit's pin still decides. The tree's pin
+  # is restored however the check ends (it runs in its own subshell).
+  cp "$tree/image.ref" "$L/image.ref.orig"
+  trap 'cp "$L/image.ref.orig" "$tree/image.ref"' EXIT
   echo "docker.io/library/archlinux@sha256:$(printf 'e%.0s' {1..64})" >"$tree/image.ref"
   promote 0 '' w0 w0
-  printf '%s\n' "$pin" >"$tree/image.ref"
+  cp "$L/image.ref.orig" "$tree/image.ref"
   world image-other w0
   echo "docker.io/library/archlinux@sha256:$(printf 'd%.0s' {1..64})" \
     >"$(wd image-other)/contents/$repo/$HEAD/image.ref"
@@ -1073,13 +1179,30 @@ check_promote_rechecks_live_before_signing() {
   local status
   # Live changes between the eligibility check and the last read before signing.
   promote 2 'live changed while set 160 was checked' w0 w0 "GH_STATE_LATER=$(wd moved)"
-  # ARCH_REPO_SIGNING_KEY beside the named variable: no checking process sees either.
+  world w0-nolist w0
+  printf '%s\n' "repos/$repo/releases\\?per_page=100 500" >"$(wd w0-nolist)/fail"
+  promote 2 'gh api failed' w0 w0 "GH_STATE_LATER=$(wd w0-nolist)"
+  # ARCH_REPO_SIGNING_KEY beside the named variable: no checking process sees either, and
+  # sign-set.sh gets only the named one.
   promote 0 '' w0 w0 ARCH_REPO_SIGNING_KEY=another-secret
+  grep -q '| env: PRIVATE_FIXTURE$' "$SIGN_LOG" ||
+    { echo "$CHECK: sign-set.sh got another key variable" >&2; exit 1; }
+  # The default variable: the key in ARCH_REPO_SIGNING_KEY reaches sign-set.sh alone.
+  promote 0 '' w0 w0 key-env=default
+  grep -q -- '--key-env ARCH_REPO_SIGNING_KEY .*| env: ARCH_REPO_SIGNING_KEY$' "$SIGN_LOG" ||
+    { echo "$CHECK: sign-set.sh did not get ARCH_REPO_SIGNING_KEY" >&2; exit 1; }
+  # Without --publish-args, nothing is written.
+  promote 0 '' w0 w0 publish-args=no
   # Usage errors stop before anything runs: a bad variable name, an existing output.
+  # R46: the publish-args file must be new and outside OUTDIR.
+  echo keep >"$L/args-exists"
+  PUBLISH_ARGS=''
   for args in "--key-env NOT-A-NAME $L/out" "--key-env PRIVATE_FIXTURE $L/sets" \
-    "--bogus x $L/out" "--set 161 $L/out"; do
+    "--bogus x $L/out" "--set 161 $L/out" "--publish-args $L/out/args $L/out" \
+    "--publish-args $L/out $L/out" "--publish-args $L/args-exists $L/out" \
+    "--publish-args $L/x/../out/args $L/out"; do
     status=0
-    rm -rf -- "$L/out"
+    rm -rf -- "$L/out" "$L/publish-args"
     : >"$IMPORTS"
     : >"$LEAKS"
     : >"$GH_LOG"
@@ -1091,9 +1214,10 @@ check_promote_rechecks_live_before_signing() {
     verdict 2 '' "$status"
     [ ! -s "$GH_LOG" ] || { echo "$CHECK: a usage error reached gh" >&2; exit 1; }
   done
+  [ "$(cat "$L/args-exists")" = keep ] || { echo "$CHECK: an existing file changed" >&2; exit 1; }
   PATH="$L/fake:$PATH" bash "$tree/bin/promote.sh" --help >"$L/log" 2>&1
   grep -q '^  11  the approval evidence' "$L/log" || { echo "$CHECK: --help" >&2; exit 1; }
-  echo "  OK $CHECK: live changing meanwhile refused; another key variable unseen; usage errors"
+  echo "  OK $CHECK: live changing or unreadable refused; key variables; publish-args; usage"
 }
 
 # The world of a missing live dependency (check_promote_replaces_missing_live_dependency): live 157

@@ -416,7 +416,7 @@ A promotion publishes the very packages the lanes tested, without rebuilding the
 
 ```sh
 bin/promote.sh --repo OWNER/NAME --set N --keys-dir DIR --approval AFILE \
-  [--first-promote N] [--key-env VAR] [--server-root URL] OUTDIR
+  [--first-promote N] [--key-env VAR] [--server-root URL] [--publish-args FILE] OUTDIR
 ```
 
 It runs as root (the probes run `pacman -Sy`) under `arch-repo-publish`, which its caller holds
@@ -446,8 +446,10 @@ decision authorizes nothing: everything is read again (`arch_repo/promote.py`).
 5. Eligibility against a fresh read of live and `[extra]` (Task 11 rule 2):
    - A `kde-unstable` set never reaches live.
    - Live is the newest published `live-<P>`, GitHub's latest, verified against the pinned key.
-     Without live, no release may be latest, and `--first-promote` must name N. With live,
-     `--first-promote` is refused.
+     Without live, the complete listing must hold no published live release and no release may
+     be latest. A listing or `releases/latest` that cannot be read exits 2: it proves nothing.
+   - The owner's `--first-promote` is approval evidence (ruling R45, exit 11): it must name N
+     when there is no live release, and is refused when there is one.
    - N's own `set-N.db` resolves (not the current candidates alias).
    - Each set's `records.tsv` is read at its own recipes commit. Only a name live alone needs may
      be absent from `[extra]`.
@@ -465,9 +467,9 @@ decision authorizes nothing: everything is read again (`arch_repo/promote.py`).
      Fusion's;
    - `full-profile/fedora` on the fork commit for a fork update, even at the same commit.
 
-   Each `(repo, commit, context)` counts once. The newest status of each must be `success`, at
-   most 90 days old and not in the future. Task 11 rule 1 must derive the same list, the
-   fork commit's Arch status included.
+   Each `(repo, commit, context)` counts once. The newest status of each must be `success`, less
+   than 90 days old and not in the future, its age taken right before the statuses are read.
+   Task 11 rule 1 must derive the same list, the fork commit's Arch status included.
 
    AFILE, the watch's proposal, is a JSON list of `set.json` approval entries (`repo`, `commit`,
    `context`, `state`, `description`, `target_url`, `created_at`). It must hold exactly those
@@ -482,17 +484,28 @@ Only then does `promote.sh` run `sign-set.sh --db plasma-fusion-full` with the v
 baseline, or with `--first` for the first set, into OUTDIR. `publish-live.sh --previous P` (or
 `--first`) publishes it.
 
+`--publish-args FILE` (ruling R46) is how Task 11's promote job gets those arguments. FILE must
+not exist yet and must lie outside OUTDIR, or promote.sh exits 2 before any check. On exit 0 only,
+promote.sh writes exactly one line there:
+
+- `--first` when it signed the first set;
+- `--previous P` otherwise, P being the live set it verified and read again under the lock.
+
+The job passes that line to `publish-live.sh`. Nothing is written on any refusal. If signing
+succeeds but the file cannot be written, promote.sh exits 2, and OUTDIR must not be published.
+
 The key is the armored private key in VAR, `ARCH_REPO_SIGNING_KEY` by default. Before any
 program starts, `promote.sh` takes VAR and `ARCH_REPO_SIGNING_KEY` out of the environment and
 never reads the key. Only `sign-set.sh` gets VAR back, once every check has passed.
 
 Other refusals exit 2: a usage error, a set not eligible, live unreadable, inconsistent or
-changed meanwhile, or a probe error. Only exit 0 leaves a signed OUTDIR.
+changed meanwhile, or a probe error. Only exit 0 leaves a signed OUTDIR to publish.
 
 What to do after a refusal:
 
 - After 10, rule 7 rebuilds the set and its lanes run again.
-- After 11 for a status 90 days old, rerun that lane.
+- After 11 for a status 90 days old, rerun that lane; for `--first-promote`, check the owner's
+  selection against live.
 - After 9, wait for `[extra]`, or relink as a new candidate built against `[extra]`.
 
 ## Asking Arch

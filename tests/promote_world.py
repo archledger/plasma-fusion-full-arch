@@ -12,7 +12,8 @@ A world is a directory that promote-unit.sh's fake gh and fake bin/verify-tag.py
     contents/<owner>/<name>/<ref>/<path>  a file at a commit, served raw
     statuses/<owner>/<name>/<commit>.json commit statuses, newest first
     tags.json                             the owner's tags: repo, then tag, then its commit
-    attest.json                           what gh attestation verify reports: run, attempt, commit
+    attest.json                           what gh attestation verify reports: run, attempt, commit,
+                                          and the digest the build attested for each package
     fail                                  lines "REGEX STATUS": an endpoint that fails with STATUS
 
 Commands (python tests/promote_world.py COMMAND ...), each named below in its function.
@@ -267,7 +268,8 @@ def cmd_candidate(world: str, folder: str, fpr: str, *options: str) -> None:
     workflow commit. OPTION: artifact=ID (41), attempt=N (1), record=no (a throwaway set),
     inputs.KEY=VALUE or inputs.KEY=- (the signed request), records=FILE, zip-set.json=FILE (the
     archive's set.json), zip-file=NAME or zip-link=NAME (one more member, a regular file or a
-    symlink), db-from=DIR (set-N.db of DIR/set's packages), image=TEXT, pkgbuild=FILE."""
+    symlink), db-from=DIR (set-N.db of DIR/set's packages), attest-from=DIR (the digests the
+    build attested, of DIR/set's packages), image=TEXT, pkgbuild=FILE."""
     world, folder = Path(world), Path(folder)
     opts = dict(o.split("=", 1) for o in options)
     setdir = folder / "set"
@@ -294,7 +296,11 @@ def cmd_candidate(world: str, folder: str, fpr: str, *options: str) -> None:
     (art / "archive.zip").write_bytes(archive)
     write_json(art / "meta.json", artifact_meta(n, artifact_id, run_id, archive))
     write_json(world / "runs" / str(run_id) / f"{attempt}.json", run_attempt(n, run_id, attempt))
-    write_json(world / "attest.json", dict(run=run_id, attempt=attempt, commit=HEAD))
+    attested = Path(opts.pop("attest-from", folder)) / "set"
+    write_json(world / "attest.json", dict(
+        run=run_id, attempt=attempt, commit=HEAD,
+        digests={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                 for p in sorted(attested.glob("*.pkg.tar.zst"))}))
     pf, recipes = sources["plasma_fusion"], sources["recipes"]
     put_content(world, pf["repo"], pf["commit"], "packaging/arch/PKGBUILD",
                 Path(opts.pop("pkgbuild", FIXTURES / "PKGBUILD-0.9.1-full")).read_bytes())

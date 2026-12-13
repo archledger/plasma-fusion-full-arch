@@ -31,9 +31,10 @@ earlier decision and probe results authorize nothing; everything is read again h
 5. Eligibility (Task 11 rule 2), from a fresh read of live:
    - A kde-unstable set never reaches live.
    - Live is the newest published live-<P>, GitHub's latest, read by asset ID and verified against
-     the pinned key (livecheck.current_live, download_baseline). With live, --first-promote is
-     refused. Without live, the complete listing must hold no published live release, no release
-     may be GitHub's latest, and --first-promote must name N.
+     the pinned key (livecheck.current_live, download_baseline). Without live, the complete
+     listing must hold no published live release and no release may be GitHub's latest; when
+     that cannot be read, it exits 2. With live, --first-promote is refused; without live, it
+     must name N. Both are approval evidence and exit 11 (R45).
    - N's own set-N.db, matching set.json, resolves against [extra] (bin/resolve.sh).
    - records.tsv at each set's own recipes commit, and one [extra] version per name
      (bin/arch-versions.sh --allow-missing): plasma-workspace, the Qt modules, what the set
@@ -58,7 +59,8 @@ earlier decision and probe results authorize nothing; everything is read again h
      published set.json's approval; the artifact stays untouched.
 7. Last, live is read again: the same release and bytes, or still none. The staged set (STAGE/set:
    the artifact's packages and the new set.json) and either the verified baseline (STAGE/live) or
-   STAGE/first are written for sign-set.sh.
+   STAGE/first are written for sign-set.sh, and STAGE/publish-args, the matching publish-live.sh
+   arguments (--previous P or --first; R46).
 
 Live's owner tags are not checked again (R44). Its kwin-fusion version comes from its signed
 package, and its tag text is bound to that package by anchored_sources (R41).
@@ -105,7 +107,8 @@ exit status:
   8   an owner tag of the set, the fork's or Plasma Fusion's, is not verified
   9   [extra] lacks or has moved past a version the set links
   10  the set's artifact is confirmed expired or gone: rebuild and rerun the lanes (rule 7)
-  11  the approval evidence is not verified or does not match --approval
+  11  the approval evidence is not verified or does not match --approval, or the owner's
+      --first-promote is missing without live, given with live, or names another set (R45)
 """
 RAW = "Accept: application/vnd.github.raw+json"
 RECORD_FIELDS = ("artifact_id", "artifact_sha256", "database_sha256", "head_sha", "inputs",
@@ -319,6 +322,10 @@ def recover_upload(repo: str, manifest: Manifest, snapshot: bytes, record: dict,
     if not isinstance(meta, dict):
         raise ValueError(f"artifact {aid}: unexpected metadata")
     if meta.get("expired") is True:
+        # Expiry counts only for the signed artifact itself: metadata about another ID or name
+        # proves nothing, and is refused as unverifiable (exit 7), not as expiry.
+        if meta.get("id") != aid or meta.get("name") != f"set-{n}":
+            raise ValueError(f"artifact {aid} is not the upload the signed record binds")
         raise Refusal(LOST, f"artifact {aid} of set {n} has expired: rebuild it and rerun its "
                       "lanes (rule 7)")
     run = meta.get("workflow_run")
@@ -641,7 +648,6 @@ def check(args) -> int:
     if not stat.S_ISDIR(stage.lstat().st_mode) or any(stage.iterdir()):
         raise Refusal(REFUSED, "the stage must be an empty directory")
     server = ["--server-root", args.server_root] if args.server_root else []
-    now = datetime.now(timezone.utc)
     with tempfile.TemporaryDirectory(prefix="promote-") as scratch:
         scratch = Path(scratch)
         home = scratch / "gnupg"
@@ -661,20 +667,29 @@ def check(args) -> int:
             check_tags(c)
         with failing(BINDING):
             check_provenance(repo, record, setdir)
+            # check-set.sh covers what livegate.anchored_sources would check for N, for all nine
+            # packages, not just the three anchors: each package's digest against set.json, which
+            # the signed record binds; its .PKGINFO name, version and arch; kwin-fusion's version
+            # from the fork tag and the seven's from v<pkgver>; and exactly one xdata source=,
+            # recipes= and set= line each. So anchored_sources is not called separately.
             check_set(c, request, repo, record, pkgbuild, setdir, scratch)
         # 5.
         with failing(REFUSED):
             found = read_live(repo, verifier, scratch / "live")
             live, release = found if found else (None, None)
+            # R45: the owner's explicit selection is approval evidence (exit 11); a listing
+            # that cannot be read stays exit 2 above, since it proves nothing.
             if live is not None and first is not None:
-                raise ValueError(f"live set {live.manifest.set} exists: --first-promote is only "
-                                 "for the first live set")
+                raise Refusal(APPROVAL, f"live set {live.manifest.set} exists: --first-promote "
+                              "is only for the first live set")
             if live is None and first != number:
-                raise ValueError(f"no live release: the first promotion needs the owner's "
-                                 f"explicit --first-promote {number}")
+                raise Refusal(APPROVAL, f"no live release: the first promotion needs the owner's "
+                              f"explicit --first-promote {number}")
             fork_update, reasons = eligibility(c, files["db"], live, server, scratch)
         # 6.
         with failing(APPROVAL):
+            # The statuses' age is taken now, right before they are read, not at the start.
+            now = datetime.now(timezone.utc)
             verified = statuses(required(c, live.manifest if live else None, fork_update), now)
             check_proposal(args.approval, verified)
         # 7.
@@ -692,13 +707,16 @@ def check(args) -> int:
             for p in c.packages:
                 shutil.copyfile(setdir / p.file, stage / "set" / p.file)
             (stage / "set" / "set.json").write_text(text)
+            # The publish-live.sh arguments that match this signing (R46): the live set just
+            # verified and read again, or the first.
+            previous = f"--previous {live.manifest.set}" if live else "--first"
+            (stage / "publish-args").write_text(previous + "\n")
             if live is None:
                 (stage / "first").write_text("")
             else:
                 (stage / "live").mkdir()
                 for name, data in live.files.items():
                     (stage / "live" / name).write_bytes(data)
-    previous = f"--previous {live.manifest.set}" if live else "--first"
     print(f"Set {number} may be signed for live: {'; '.join(reasons)}.")
     print(f"Approval: {', '.join(f'{a.context} on {a.repo}@{a.commit}' for a in verified)}.")
     print(f"Publish the signed output with bin/publish-live.sh {previous}, still under "
