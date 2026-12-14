@@ -1445,6 +1445,40 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.decided(replace(held, open_reports={"promote-refused-161"})),
                          [built(candidate_request(s.live, "testing")), MOVE])
 
+    def test_record_move_holder_must_resolve(self):
+        # R80: a holder must resolve against [extra]: ok in the [extra] branch; ok or only
+        # waiting for [extra] (R78) in the testing branch. A missing resolution is not ok. 161,
+        # live's three commits, current and approved, records the move.
+        def resolving(s: WatchState, *unsatisfied: str) -> WatchState:
+            return replace(s, candidate_resolution={161: Resolution(not unsatisfied,
+                                                                    list(unsatisfied))})
+
+        def held(s: WatchState, m: Manifest) -> WatchState:
+            return with_status(with_candidate(s, m, current=True), KW, KWIN, ARCH,
+                               description="set=161")
+
+        live = no_candidates(base(LIVE))
+        extra = held(move_in_extra(live), holder(161, target="extra"))
+        self.assertEqual(self.decided(extra), [promoted(extra, 161, (KW, KWIN, ARCH))])
+        testing = held(move_in_testing(live), holder(161))
+        self.assertEqual(self.decided(testing), [])
+        for target, s in (("extra", extra), ("testing", testing)):
+            rebuild = [built(candidate_request(live.live, target)), MOVE]
+            for what, state in {
+                "a genuine failure": resolving(s, "libinput.so=10-64"),
+                "no resolution": replace(s, candidate_resolution={}),
+            }.items():
+                with self.subTest(target=target, what=what):
+                    self.assertEqual(self.decided(state), rebuild)
+        # Only in testing may a holder fail to resolve while it waits for [extra]'s Qt.
+        waits = [f"{q}=6.12.2" for q in QT]
+        ahead = held(move_in_testing(live), against_qt(holder(161), "6.12.2"))
+        self.assertEqual(self.decided(resolving(ahead, *waits)), [])
+        # In [extra] such a wait does not hold, even where no link gap shows it (qt6-tools is a
+        # Qt module it pins but does not link).
+        tools = resolving(extra, "qt6-tools=6.12.2")
+        self.assertEqual(self.decided(tools), [built(candidate_request(live.live)), MOVE])
+
     def test_qt_rebuild_that_also_refreshes_a_record_is_reported(self):
         # The rebuild, built against [extra], refreshes the stale record without its lane (R15):
         # rule 7a builds nothing more for it.

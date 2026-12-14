@@ -429,10 +429,8 @@ def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources,
     if not (_current(state, s) or _approved(verdicts, s)):
         return False
     waits = waiting and s.target in ("testing", "kde-unstable")
-    resolution = state.candidate_resolution.get(s.set)
     rows = state.records_table.get(s.sources.recipes.commit)
-    if resolution is None or rows is None or not (
-            resolution.ok or (waits and _waits_to_resolve(state, s))):
+    if rows is None or not _resolving(state, s, waits):
         return False
     asked = names(s, rows)
     if any(name not in versions for name in asked) or any(
@@ -444,6 +442,13 @@ def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources,
         return False
     return not any(not (waits and vercmp(recorded, available) > 0)
                    for _, _, recorded, available in stale_records(s, rows, versions))
+
+
+def _resolving(state: WatchState, s: Manifest, waits: bool) -> bool:
+    """Whether S resolves against [extra], or with WAITS only waits for it (R78); no resolution
+    is no ok."""
+    resolution = state.candidate_resolution.get(s.set)
+    return resolution is not None and (resolution.ok or (waits and _waits_to_resolve(state, s)))
 
 
 def _waits_to_resolve(state: WatchState, s: Manifest) -> bool:
@@ -989,7 +994,8 @@ def _record_moves(state: WatchState, sets: list[Manifest], verdicts: dict, rebui
     against testing (built ahead). A holder covers the proposal: a verified set of live's sources
     and tags, its artifact there, above live, current or approved, without an open
     promote-refused report (it could not reach live), recording what that repository has, and
-    with no link gap in [extra]; in testing it may be behind [extra], never past it (R75).
+    with no link gap in [extra]; in testing it may be behind [extra], never past it (R75). It
+    resolves against [extra]; in testing it may instead only wait for [extra] (R80, R78).
     Report(record-move-<part>) while a Build is proposed or a holder waits for its lane. Nothing
     when rule 4's rebuild refreshes the [extra] move (R15), across a Plasma series (R62), or when
     a newer fork is promoted (rule 8a)."""
@@ -1022,7 +1028,8 @@ def _record_moves(state: WatchState, sets: list[Manifest], verdicts: dict, rebui
                and (_current(state, h) or _approved(verdicts, h))
                and not stale_records(h, rows, versions)
                and not (_gapped(h, state.extra_versions) if target == "extra"
-                        else link_gaps(h, state.extra_versions).past)]
+                        else link_gaps(h, state.extra_versions).past)
+               and _resolving(state, h, waits=target == "testing")]
     request = _candidate_request(live.sources, target)
     holder = max(holders, key=lambda h: h.set) if holders else None
     waiting = [h for h in holders if not _approved(verdicts, h)]
