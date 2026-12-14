@@ -1289,10 +1289,21 @@ check_promote_rechecks_live_before_signing() {
     verdict 2 "the publish-args file's directory must exist and be writable" "$status"
     [ ! -s "$GH_LOG" ] || { echo "$CHECK: a usage error reached gh" >&2; exit 1; }
   done
-  for args in "--key-env NOT-A-NAME $L/out" "--key-env PRIVATE_FIXTURE $L/sets" \
-    "--bogus x $L/out" "--set 161 $L/out" "--publish-args $L/out/args $L/out" \
-    "--publish-args $L/out $L/out" "--publish-args $L/args-exists $L/out" \
-    "--publish-args $L/x/../out/args $L/out"; do
+  # Each with its reason (R49(1)): a file inside OUTDIR is refused by the directory check, since
+  # OUTDIR must not exist yet; the containment check is what refuses OUTDIR itself.
+  local usage=(
+    "--key-env NOT-A-NAME $L/out" 'invalid key environment variable'
+    "--key-env PRIVATE_FIXTURE $L/sets" 'output path already exists'
+    "--bogus x $L/out" 'unknown option --bogus'
+    "--set 161 $L/out" '--set given twice'
+    "--publish-args $L/out/args $L/out" "the publish-args file's directory must exist"
+    "--publish-args $L/out $L/out" 'the publish-args file must be outside OUTDIR'
+    "--publish-args $L/args-exists $L/out" 'the publish-args file already exists'
+    "--publish-args $L/x/../out/args $L/out" "the publish-args file's directory must exist"
+  )
+  local i reason
+  for ((i = 0; i < ${#usage[@]}; i += 2)); do
+    args=${usage[i]} reason=${usage[i + 1]}
     status=0
     rm -rf -- "$L/out" "$L/publish-args"
     : >"$IMPORTS"
@@ -1303,7 +1314,7 @@ check_promote_rechecks_live_before_signing() {
     env PRIVATE_FIXTURE="$private" GH_STATE="$(wd w0)" PATH="$L/fake:$PATH" \
       bash "$tree/bin/promote.sh" --repo "$repo" --set 160 --keys-dir "$keys" \
       --approval "$A/w0" $args >"$L/log" 2>&1 || status=$?
-    verdict 2 '' "$status"
+    verdict 2 "$reason" "$status"
     [ ! -s "$GH_LOG" ] || { echo "$CHECK: a usage error reached gh" >&2; exit 1; }
   done
   [ "$(cat "$L/args-exists")" = keep ] || { echo "$CHECK: an existing file changed" >&2; exit 1; }
