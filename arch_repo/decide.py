@@ -36,7 +36,8 @@ decide() applies Task 11's rules in order:
    rebuilds live's tags without a lane (rebuild-tag when a tag does not verify,
    record-refreshed-by-qt-rebuild for records it refreshes), a series move is held
    (held-series-<a.b>), and any other move builds live's sources for the lane (other-move),
-   unless a set covers that request as rules 7 and 8 cover (R63).
+   unless a set covers that request as rules 7 and 8 cover (R63), but able to go live now: not
+   one only waiting for [extra] (R69).
 7. Recovery: binding-<R> for each binding error not acknowledged; a fresh candidate against
    [extra] for a verified set that needs one (its artifact expired, or approved and failing to
    resolve or not above live, or a newer fork at live's commits the lane cannot retest), the
@@ -48,7 +49,8 @@ decide() applies Task 11's rules in order:
 8a. One candidate at a time per candidates database: the proposals of rules 6, 7a, 2a, 7 and
    8, in that priority, then the newest fork; the winner is chosen before rule 9 and before
    coverage by a set awaiting its lane, and nothing falls through behind it (deferred-<db>); a
-   request an approved set covers is passed over (R68).
+   request an approved set covers is passed over (R68). A request several rules propose takes
+   the target and the cover of the highest-priority one (R70).
 9. A Build already in flight is dropped, and one that failed less than 6 hours ago is reported
    instead (build-failed-<hash>).
 10. Resolve each open report the watch owns once its condition is read as cleared.
@@ -390,12 +392,13 @@ class _Proposal:
         return r.kwin.commit, r.kwin.tag, r.pf.commit, r.pf.tag, r.recipes
 
 
-def _covering(state: WatchState, sets: list[Manifest], verdicts: dict,
-              sources: Sources) -> tuple[str | None, bool]:
+def _covering(state: WatchState, sets: list[Manifest], verdicts: dict, sources: Sources,
+              waiting: bool = True) -> tuple[str | None, bool]:
     """Rules 7 and 8's coverage, also rule 6's (R63): why a set covers a candidate request of
     SOURCES (its three commits and both tags), or None, and whether that cover reserves the
-    database: no approved set covers it, only one current and awaiting its lane (R68)."""
-    cover = [s for s in sets if _covers(state, s, verdicts, sources)]
+    database: no approved set covers it, only one current and awaiting its lane (R68). Without
+    WAITING (rule 6, R69) no set may cover while it only waits for [extra]."""
+    cover = [s for s in sets if _covers(state, s, verdicts, sources, waiting)]
     approved = [s for s in cover if _approved(verdicts, s)]
     if approved:
         return f"set {approved[0].set} (approved) covers it", False
@@ -404,15 +407,17 @@ def _covering(state: WatchState, sets: list[Manifest], verdicts: dict,
     return None, False
 
 
-def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources) -> bool:
+def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources,
+            waiting: bool) -> bool:
     """Whether set S covers a request of SOURCES: S has a verified binding (the caller's sets are
     those), its artifact, and with live no fork downgrade and S.set > live.set; it is current in
     its database or approved, and no promote-refused-<S> report is open (R67). Otherwise
     eligible under rule 2, without its reason or the owner's selection: resolving from its own
     database, its records table, an [extra] result for every name asked for it, no link gap and
-    no stale record. A testing or beta set may instead only wait for [extra] (rules 7 and 8
-    alone): links behind with none past, its Plasma ahead of plasma-workspace, and records ahead
-    of [extra] (built against what testing has); a record behind [extra] is stale."""
+    no stale record. With WAITING (rules 7 and 8 alone; not rule 6, R69) a testing or beta set
+    may instead only wait for [extra]: links behind with none past, its Plasma ahead of
+    plasma-workspace, and records ahead of [extra] (built against what testing has); a record
+    behind [extra] is stale."""
     live, versions = state.live, state.extra_versions
     if (s.sources != sources or state.artifact_ok.get(s.set) is not True
             or promote_refused(s.set) in state.open_reports
@@ -428,7 +433,7 @@ def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources) ->
     if any(name not in versions for name in asked) or any(
             versions[name] is None for name in asked if name not in s.linked):
         return False
-    waits = s.target in ("testing", "kde-unstable")
+    waits = waiting and s.target in ("testing", "kde-unstable")
     gaps = link_gaps(s, versions)
     if gaps.past or (gaps.behind and not waits) or (
             vercmp(s.pins["plasma"], versions["plasma-workspace"]) > 0 and not waits):
@@ -690,7 +695,8 @@ def _live_moves(state: WatchState, sets: list[Manifest], verdicts: dict,
             out += [a for a in rebuild if a is not None]
         elif move == "other" and builds:
             request = _candidate_request(live.sources)
-            covered, reserves = _covering(state, sets, verdicts, live.sources)
+            # R69: the cover must be able to go live now, so it may not wait for [extra].
+            covered, reserves = _covering(state, sets, verdicts, live.sources, waiting=False)
             out += [_Proposal("6", request, fork, covered, reserves=reserves), Report(
                 "other-move", f"Arch moved what live set {live.set} depends on",
                 f"Live set {live.set} is unsatisfied in [extra], outside its Qt and Plasma "
@@ -1164,8 +1170,8 @@ def _before(a: _Proposal, b: _Proposal) -> int:
 
 def _schedule(state: WatchState, items: list) -> list[Action]:
     """Rule 8a, then rule 9. Proposals of the same three commits and both tags are one request,
-    at the highest-priority rule's target (recovery before discovery), covered only when each
-    rule finds it covered. Per candidates database the winner is chosen before rule 9 among
+    at the highest-priority rule's target (recovery before discovery), covered as that lead rule
+    finds it (R70). Per candidates database the winner is chosen before rule 9 among
     proposals not deferred, skipping only those covered by an approved set, which needs no place
     in the database (R68). Nothing is built there while a run holds it, or when the winner is
     covered by a set awaiting its lane or is backing off: the rest never falls through. Rule 9
@@ -1179,10 +1185,11 @@ def _schedule(state: WatchState, items: list) -> list[Action]:
     leads = []
     for proposals in groups.values():
         lead = min(proposals, key=lambda p: (_PRIORITY[p.rule], p.rule != "7"))
-        covered = None if any(p.covered is None for p in proposals) else lead.covered
+        # R70: covered, and reserving, exactly as the lead rule, whose target it takes. The
+        # other rules act again once they are no longer merged with a covered lead.
         deferred = lead.deferred if all(p.deferred for p in proposals) else None
-        reserves = covered is not None and any(p.reserves for p in proposals)
-        leads.append(_Proposal(lead.rule, lead.request, lead.fork, covered, deferred, reserves))
+        leads.append(_Proposal(lead.rule, lead.request, lead.fork, lead.covered, deferred,
+                               lead.reserves))
     outcome: dict[tuple, Action | None] = {}
     deferrals: list[Action] = []
     reserved = _reserved(state)

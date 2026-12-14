@@ -1244,6 +1244,10 @@ class DecideTest(unittest.TestCase):
                 n, {"linked.kconfig": "6.33.0"}), current=True), []),
             "its Plasma ahead of [extra]": (with_candidate(s, changed_manifest(
                 n, {"pins.plasma": "6.8.5"}), current=True), []),
+            # Built in testing and only waiting for [extra], it cannot go live now: rule 6 takes
+            # no waiting exception (R69).
+            "a testing set behind [extra]": (with_candidate(s, changed_manifest(
+                n, {"target": "testing", "linked.kconfig": "6.33.0"}), current=True), []),
             "a record ahead of [extra]": (with_candidate(s, changed_manifest(
                 n, {"records.decoration.kdecoration": "6.8.5"}), current=True), []),
         }.items():
@@ -2233,6 +2237,66 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.decided(lane_runs), [reported("other-move"), DEFERRED])
         self.assertEqual(self.decided(other), [built(candidate_request(live.live)),
                                                reported("other-move"), DEFERRED])
+
+    def test_merged_request_is_covered_as_its_lead_rule(self):
+        # R70: one request proposed by several rules is covered exactly when its lead (the
+        # highest-priority rule, whose target it takes) is covered. The others act again once
+        # they are no longer merged with a covered lead.
+        live = no_candidates(base(LIVE))
+        other = replace(move_in_testing(live),
+                        live_resolution=Resolution(False, ["libinput.so=10-64"]))
+        extra, testing = candidate_request(live.live), candidate_request(live.live, "testing")
+        # Trigger A: live's other move (rule 6, extra) and its testing-only record move (rule
+        # 7a, testing) are one request at rule 6's target, uncovered: it is built.
+        self.assertEqual(self.decided(other), [built(extra), reported("other-move"), MOVE])
+        # Built against [extra], set 161 records kdecoration 6.8.4: it covers rule 6 and holds
+        # no testing move. No Build again; both moves stay reported.
+        s161 = renumbered(snapshot(), 161, {"target": "extra"})
+        made = with_candidate(other, s161, current=True)
+        self.assertEqual(self.decided(made), [reported("other-move"), MOVE])
+        # Once 161 is live, rule 7a builds the testing move.
+        after = replace(made, live=s161, live_resolution=OK)
+        self.assertEqual(self.decided(after), [built(candidate_request(s161, "testing")), MOVE])
+
+        # Trigger B: approved 160, live's three commits, built in testing, holds the
+        # testing-only move (rule 7a, the lead) but links kconfig 6.33.0, which [extra] has
+        # moved past (rule 2a). Covered by its lead, the request is not built.
+        c = holder(160, change={"linked.kconfig": "6.33.0"})
+        b = with_status(with_extra(with_candidate(move_in_testing(live), c, current=True),
+                                   {"kconfig": "6.34.0"}), KW, KWIN, ARCH, description="set=160")
+        self.assertEqual(self.decided(b), [reported("relink-160")])
+        # A testing set of that request, built anyway (161, linking kdecoration 6.8.5 and
+        # kconfig 6.34.0), changes nothing: no Build, and it waits for its lane.
+        t161 = holder(161, change={"linked.kconfig": "6.34.0"})
+        self.assertEqual(self.decided(with_candidate(b, t161, current=True)),
+                         [reported("relink-160"), MOVE])
+        # The lead's cover decides whether the database is kept: approved 160 holds the move, so
+        # a green branch is built even while 161, the relink, awaits its lane (R68).
+        relink = with_candidate(with_branch(b, "candidate/6.8.5-pf1", K3), renumbered(
+            snapshot(), 161, {"target": "extra", "linked.kconfig": "6.34.0"}), current=True)
+        self.assertEqual(self.decided(relink), [built(discovered("v6.8.5-pf1", K3))])
+        # Positive control: 160 built before the testing move (it records kdecoration 6.8.4)
+        # holds nothing, so the lead is uncovered and the request is built at its target.
+        old = holder(160, "6.8.4", change={"linked.kconfig": "6.33.0"})
+        lead = with_candidate(b, old, current=True)
+        self.assertEqual(self.decided(lead), [built(testing), reported("relink-160"), MOVE])
+        # When [extra] gets the move, 160's links keep it from holding there: the relink and the
+        # record move are one [extra] request again, and it is built.
+        self.assertEqual(self.decided(move_in_extra(b)),
+                         [built(extra), reported("relink-160"), MOVE])
+
+    def test_other_move_cover_must_go_live_now(self):
+        # R69: a soname bump and kdecoration 6.8.5 were in testing; rule 7a built holder 161
+        # there. The soname bump then reached [extra] alone. 161 resolves, but is behind [extra]
+        # for kdecoration: rule 2 cannot promote it, so rule 6 builds live's sources.
+        s = replace(move_in_testing(no_candidates(base(LIVE))),
+                    live_resolution=Resolution(False, ["libinput.so=10-64"]))
+        held = with_candidate(s, holder(161), current=True)
+        build = built(candidate_request(s.live))
+        self.assertEqual(self.decided(held), [build, reported("other-move"), MOVE])
+        # Positive control: a set built against [extra], with no link gap, covers it.
+        made = with_candidate(s, renumbered(snapshot(), 162, {"target": "extra"}), current=True)
+        self.assertEqual(self.decided(made), [reported("other-move"), MOVE])
 
     def test_a_set_whose_promotion_was_refused_covers_nothing(self):
         # R67: while promote-refused-<set> is open the set covers no request of rules 6, 7 and 8.
