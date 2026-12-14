@@ -25,6 +25,11 @@ class Collision(ValueError):
     """An immutable release asset has different bytes."""
 
 
+class GhError(ValueError):
+    """gh failed: an API error, say. It proves nothing about what was asked for, neither that it
+    is absent nor that it is invalid, so the watch (arch_repo/gather.py) decides nothing on it."""
+
+
 def gh(*args: str, body: dict | None = None, allow: int = 0) -> bytes | None:
     inp = json.dumps(body).encode() if body is not None else None
     result = subprocess.run(["gh", *args], input=inp, capture_output=True)
@@ -33,7 +38,7 @@ def gh(*args: str, body: dict | None = None, allow: int = 0) -> bytes | None:
     if allow and result.stderr.rstrip().endswith(f"(HTTP {allow})".encode()):
         return None
     # Do not relay GitHub's response into the workflow log.
-    raise ValueError(f"gh {args[0]} failed (exit {result.returncode})")
+    raise GhError(f"gh {args[0]} failed (exit {result.returncode})")
 
 
 def decode(data: bytes):

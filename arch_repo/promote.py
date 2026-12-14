@@ -23,6 +23,9 @@ earlier decision and probe results authorize nothing; everything is read again h
    - Only artifacts/<ID>/zip is downloaded. Its SHA-256 is checked before unpacking regular files
      with safe basenames into a fresh directory, and its set.json must be set-N.json, byte for
      byte.
+   - Task 11's watch (arch_repo/gather.py) reads every set with the same functions
+     (candidate_files, record_of, check_binding, check_pf_tag, check_upload; A6), all but the
+     download, so the two cannot read a binding differently.
 3. Both owner tags, the fork's and Plasma Fusion's, on the commits N was built from (exit 8).
 4. bin/verify-provenance.sh --exact-attempt for the signed run, attempt and workflow commit, then
    bin/check-set.sh on the unmodified artifact (run URL, the image pin at the workflow commit,
@@ -84,7 +87,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .github import decode, gh, pages
+from .github import GhError, decode, gh, pages
 from .live import Verifier, asset_list, download, scrub_environment
 from .livecheck import (
     check_tags, child_env, current_live, download_baseline, extra_versions, resolve,
@@ -163,7 +166,7 @@ def api(endpoint: str) -> tuple[bytes | None, int | None]:
     words = result.stderr.rstrip().rsplit(b"(HTTP ", 1)
     if len(words) == 2 and words[1].endswith(b")") and words[1][:-1].isdigit():
         return None, int(words[1][:-1])
-    raise ValueError(f"gh api failed (exit {result.returncode})")
+    raise GhError(f"gh api failed (exit {result.returncode})")
 
 
 def raw(repo: str, path: str, ref: str) -> bytes:
@@ -186,11 +189,25 @@ def candidates(repo: str, number: int) -> tuple[Manifest, dict[str, bytes]]:
     each listed exactly once and read by asset ID."""
     releases = f"repos/{repo}/releases"
     with failing(BINDING):
-        release = decode(gh("api", f"{releases}/tags/candidates"))
-        if not (isinstance(release, dict) and release.get("tag_name") == "candidates"
-                and release.get("prerelease") is True and release.get("draft") is False):
-            raise ValueError("candidates is not a published prerelease")
-        inventory = asset_list(releases, release.get("id"))
+        return candidate_files(releases, candidates_inventory(releases), number)
+
+
+def candidates_inventory(releases: str) -> list[dict]:
+    """The complete asset listing of the candidates release, which must be a published
+    prerelease."""
+    release = decode(gh("api", f"{releases}/tags/candidates"))
+    if not (isinstance(release, dict) and release.get("tag_name") == "candidates"
+            and release.get("prerelease") is True and release.get("draft") is False):
+        raise ValueError("candidates is not a published prerelease")
+    return asset_list(releases, release.get("id"))
+
+
+def candidate_files(releases: str, inventory: list[dict],
+                    number: int) -> tuple[Manifest, dict[str, bytes]]:
+    """candidates() from the candidates release's complete INVENTORY. The watch reads every set
+    with it too (arch_repo/gather.py), so it raises what it meets as it is: GhError when gh
+    fails, ValueError for a file that is not what it must be, and Refusal for a trial set or a
+    file missing or listed twice."""
     listed: dict[str, list[dict]] = {}
     for asset in inventory:
         listed.setdefault(asset.get("name"), []).append(asset)
@@ -202,17 +219,15 @@ def candidates(repo: str, number: int) -> tuple[Manifest, dict[str, bytes]]:
                           "needs a fresh verified build and lane, never a reconstructed one")
         if len(found) > 1:
             raise Refusal(BINDING, f"candidates lists {name} twice")
-        with failing(BINDING):
-            data = download(releases, found[0])
-            if found[0].get("digest") not in (None, f"sha256:{sha256(data)}"):
-                raise ValueError(f"{name} differs from its listed digest")
+        data = download(releases, found[0])
+        if found[0].get("digest") not in (None, f"sha256:{sha256(data)}"):
+            raise ValueError(f"{name} differs from its listed digest")
         return data
 
     files = {"set": fetch(f"set-{number}.json")}
-    with failing(BINDING):
-        manifest = load(files["set"].decode())
-        if manifest.set != number:
-            raise ValueError(f"set-{number}.json describes set {manifest.set}")
+    manifest = load(files["set"].decode())
+    if manifest.set != number:
+        raise ValueError(f"set-{number}.json describes set {manifest.set}")
     if manifest.signing != "repo":
         raise Refusal(REFUSED, f"set {number} was built for a throwaway trial; only a "
                       "repository-key candidate reaches live")
@@ -309,8 +324,30 @@ def check_pf_tag(manifest: Manifest) -> bytes:
 
 def recover_upload(repo: str, manifest: Manifest, snapshot: bytes, record: dict,
                    setdir: Path) -> int:
-    """The artifact and run attempt by their signed values, then the archive by ID alone, into
-    SETDIR. Returns the repository's ID."""
+    """The artifact and run attempt by their signed values (check_upload), then the archive by
+    ID alone, into SETDIR. Returns the repository's ID."""
+    repo_id = check_upload(repo, manifest, record)
+    n, aid = manifest.set, record["artifact_id"]
+    body, status = api(f"repos/{repo}/actions/artifacts/{aid}/zip")
+    if status == 410:
+        raise Refusal(LOST, f"artifact {aid} of set {n} is gone: rebuild it and rerun its lanes "
+                      "(rule 7)")
+    if body is None:
+        raise ValueError(f"downloading artifact {aid} failed (HTTP {status})")
+    if sha256(body) != record["artifact_sha256"]:
+        raise ValueError(f"the archive of artifact {aid} differs from the SHA-256 the signed "
+                         "record binds")
+    unpack(body, setdir)
+    if (setdir / "set.json").read_bytes() != snapshot:
+        raise ValueError(f"the artifact's set.json is not set-{n}.json, byte for byte")
+    return repo_id
+
+
+def check_upload(repo: str, manifest: Manifest, record: dict) -> int:
+    """The artifact by its signed ID alone and its run attempt by the signed attempt, never by
+    name or the latest attempt. Returns the repository's ID. Refusal(LOST) when the artifact is
+    confirmed expired or gone; GhError when a read fails, which proves neither; ValueError when
+    either is not what the record binds. The watch reads each set's upload with it."""
     n, aid = manifest.set, record["artifact_id"]
     run_id, attempt = record["run_id"], record["run_attempt"]
     body, status = api(f"repos/{repo}/actions/artifacts/{aid}")
@@ -318,8 +355,8 @@ def recover_upload(repo: str, manifest: Manifest, snapshot: bytes, record: dict,
         raise Refusal(LOST, f"artifact {aid} of set {n} is gone: rebuild it and rerun its lanes "
                       "(rule 7)")
     if body is None:
-        raise Refusal(BINDING, f"reading artifact {aid} failed (HTTP {status}); that proves "
-                      "neither expiry nor loss")
+        raise GhError(f"reading artifact {aid} failed (HTTP {status}); that proves neither "
+                      "expiry nor loss")
     meta = decode(body)
     if not isinstance(meta, dict):
         raise ValueError(f"artifact {aid}: unexpected metadata")
@@ -343,7 +380,7 @@ def recover_upload(repo: str, manifest: Manifest, snapshot: bytes, record: dict,
         raise ValueError(f"artifact {aid} is not the upload the signed record binds")
     body, status = api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
     if body is None:
-        raise ValueError(f"reading attempt {attempt} of run {run_id} failed (HTTP {status})")
+        raise GhError(f"reading attempt {attempt} of run {run_id} failed (HTTP {status})")
     build = decode(body)
     repository = build.get("repository") if isinstance(build, dict) else None
     number = build.get("run_number") if isinstance(build, dict) else None
@@ -354,18 +391,6 @@ def recover_upload(repo: str, manifest: Manifest, snapshot: bytes, record: dict,
             and build.get("event") == "workflow_dispatch"
             and repository.get("full_name") == repo and repository.get("id") == repo_id):
         raise ValueError(f"attempt {attempt} of run {run_id} is not the build of set {n}")
-    body, status = api(f"repos/{repo}/actions/artifacts/{aid}/zip")
-    if status == 410:
-        raise Refusal(LOST, f"artifact {aid} of set {n} is gone: rebuild it and rerun its lanes "
-                      "(rule 7)")
-    if body is None:
-        raise ValueError(f"downloading artifact {aid} failed (HTTP {status})")
-    if sha256(body) != record["artifact_sha256"]:
-        raise ValueError(f"the archive of artifact {aid} differs from the SHA-256 the signed "
-                         "record binds")
-    unpack(body, setdir)
-    if (setdir / "set.json").read_bytes() != snapshot:
-        raise ValueError(f"the artifact's set.json is not set-{n}.json, byte for byte")
     return repo_id
 
 
@@ -444,11 +469,12 @@ def names(manifest: Manifest, rows: list[RecordRow]) -> set[str]:
             *(row.package for row in rows if row.mode in ("exact", "ignore"))}
 
 
-def resolution(database: bytes, folder: Path, server: list[str]) -> list[str]:
-    """resolve.sh's lines for plasma-fusion-full from DATABASE: ok, or unsatisfied DEP lines."""
+def resolution(database: bytes, folder: Path, server: list[str], name: str = DB_LIVE) -> list[str]:
+    """resolve.sh's lines for plasma-fusion-full from DATABASE, as the repository NAME: ok, or
+    unsatisfied DEP lines. The watch names a candidate set's database c<R>."""
     folder.mkdir()
-    (folder / f"{DB_LIVE}.db").write_bytes(database)
-    lines = resolve(folder, server)
+    (folder / f"{name}.db").write_bytes(database)
+    lines = resolve(folder, server, name)
     if lines != ["ok"] and not (lines and all(
             line.startswith("unsatisfied ") and line[12:] for line in lines)):
         raise ValueError("resolve.sh printed a line that is neither ok nor unsatisfied")
