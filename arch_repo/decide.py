@@ -46,8 +46,9 @@ decide() applies Task 11's rules in order:
 8. Discovery: a green candidate/<X.Y.Z>-pf<N> branch above live's fork (or the floor without
    live) builds its head with the tag its name gives.
 8a. One candidate at a time per candidates database: the proposals of rules 6, 7a, 2a, 7 and
-   8, in that priority, then the newest fork; the winner is chosen before coverage and rule 9,
-   and nothing falls through behind it (deferred-<db>).
+   8, in that priority, then the newest fork; the winner is chosen before rule 9 and before
+   coverage by a set awaiting its lane, and nothing falls through behind it (deferred-<db>); a
+   request an approved set covers is passed over (R68).
 9. A Build already in flight is dropped, and one that failed less than 6 hours ago is reported
    instead (build-failed-<hash>).
 10. Resolve each open report the watch owns once its condition is read as cleared.
@@ -371,14 +372,16 @@ def _approved(verdicts: dict, s: Manifest) -> bool:
 class _Proposal:
     """A candidate Build a rule asks for (rule 8a): RULE (6, 7a, 2a, 7 or 8), the request, the
     kwin-fusion pkgver of its fork, why it needs no Build (a set covers it under its own rule)
-    or None, and why it must wait whatever else is built (rule 7's record-move deferral) or
-    None."""
+    or None, why it must wait whatever else is built (rule 7's record-move deferral) or None,
+    and whether its cover reserves the database: only sets current in it and unapproved,
+    awaiting their lane, cover it (R68). An approved set is promoted from its artifact (R7)."""
 
     rule: str
     request: BuildRequest
     fork: str
     covered: str | None
     deferred: str | None = None
+    reserves: bool = False
 
     @property
     def inputs(self) -> tuple:
@@ -388,44 +391,50 @@ class _Proposal:
 
 
 def _covering(state: WatchState, sets: list[Manifest], verdicts: dict,
-              sources: Sources) -> str | None:
+              sources: Sources) -> tuple[str | None, bool]:
     """Rules 7 and 8's coverage, also rule 6's (R63): why a set covers a candidate request of
-    SOURCES (its three commits and both tags), or None. The set S has a verified binding (SETS
-    are those), its artifact, and with live no fork downgrade and S.set > live.set; it is current
-    in its database or approved, and no promote-refused-<S> report is open (R67). Otherwise
+    SOURCES (its three commits and both tags), or None, and whether that cover reserves the
+    database: no approved set covers it, only one current and awaiting its lane (R68)."""
+    cover = [s for s in sets if _covers(state, s, verdicts, sources)]
+    approved = [s for s in cover if _approved(verdicts, s)]
+    if approved:
+        return f"set {approved[0].set} (approved) covers it", False
+    if cover:
+        return f"set {cover[0].set} (current, awaiting its lane) covers it", True
+    return None, False
+
+
+def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources) -> bool:
+    """Whether set S covers a request of SOURCES: S has a verified binding (the caller's sets are
+    those), its artifact, and with live no fork downgrade and S.set > live.set; it is current in
+    its database or approved, and no promote-refused-<S> report is open (R67). Otherwise
     eligible under rule 2, without its reason or the owner's selection: resolving from its own
     database, its records table, an [extra] result for every name asked for it, no link gap and
     no stale record. A testing or beta set may instead only wait for [extra] (rules 7 and 8
     alone): links behind with none past, its Plasma ahead of plasma-workspace, and records ahead
     of [extra] (built against what testing has); a record behind [extra] is stale."""
     live, versions = state.live, state.extra_versions
-    for s in sets:
-        if (s.sources != sources or state.artifact_ok.get(s.set) is not True
-                or promote_refused(s.set) in state.open_reports
-                or (live is not None and (s.set <= live.set or not _not_older_fork(s, live)))):
-            continue
-        current = _current(state, s)
-        if not (current or _approved(verdicts, s)):
-            continue
-        resolution = state.candidate_resolution.get(s.set)
-        rows = state.records_table.get(s.sources.recipes.commit)
-        if resolution is None or not resolution.ok or rows is None:
-            continue
-        asked = names(s, rows)
-        if any(name not in versions for name in asked) or any(
-                versions[name] is None for name in asked if name not in s.linked):
-            continue
-        waits = s.target in ("testing", "kde-unstable")
-        gaps = link_gaps(s, versions)
-        if gaps.past or (gaps.behind and not waits) or (
-                vercmp(s.pins["plasma"], versions["plasma-workspace"]) > 0 and not waits):
-            continue
-        if any(not (waits and vercmp(recorded, available) > 0)
-               for _, _, recorded, available in stale_records(s, rows, versions)):
-            continue
-        how = "current in its database" if current else "approved"
-        return f"set {s.set} ({how}) covers it"
-    return None
+    if (s.sources != sources or state.artifact_ok.get(s.set) is not True
+            or promote_refused(s.set) in state.open_reports
+            or (live is not None and (s.set <= live.set or not _not_older_fork(s, live)))):
+        return False
+    if not (_current(state, s) or _approved(verdicts, s)):
+        return False
+    resolution = state.candidate_resolution.get(s.set)
+    rows = state.records_table.get(s.sources.recipes.commit)
+    if resolution is None or not resolution.ok or rows is None:
+        return False
+    asked = names(s, rows)
+    if any(name not in versions for name in asked) or any(
+            versions[name] is None for name in asked if name not in s.linked):
+        return False
+    waits = s.target in ("testing", "kde-unstable")
+    gaps = link_gaps(s, versions)
+    if gaps.past or (gaps.behind and not waits) or (
+            vercmp(s.pins["plasma"], versions["plasma-workspace"]) > 0 and not waits):
+        return False
+    return not any(not (waits and vercmp(recorded, available) > 0)
+                   for _, _, recorded, available in stale_records(s, rows, versions))
 
 
 def _kept(promoted: Manifest | None, fork: str, tag: str | None) -> bool:
@@ -613,11 +622,12 @@ def _relinks(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdi
                 or not _kept(promoted, fork, c.sources.kwin.tag)):
             continue
         request = _candidate_request(c.sources)
-        cover = next((s for s in sets if s.sources == c.sources
-                      and (_current(state, s) or verdicts[s.set].approval is not None)
-                      and _eligible(state, s, reason=False)), None)
-        if cover is not None:
-            out.append(_Proposal("2a", request, fork, f"set {cover.set} is that relink"))
+        cover = [s for s in sets if s.sources == c.sources
+                 and (_current(state, s) or verdicts[s.set].approval is not None)
+                 and _eligible(state, s, reason=False)]
+        if cover:
+            out.append(_Proposal("2a", request, fork, f"set {cover[0].set} is that relink",
+                                 reserves=not any(_approved(verdicts, s) for s in cover)))
             continue
         lines = [f"- {name}: set {c.set} links {built}, [extra] has {available}"
                  for name, built, available in past]
@@ -680,8 +690,8 @@ def _live_moves(state: WatchState, sets: list[Manifest], verdicts: dict,
             out += [a for a in rebuild if a is not None]
         elif move == "other" and builds:
             request = _candidate_request(live.sources)
-            out += [_Proposal("6", request, fork,
-                              _covering(state, sets, verdicts, live.sources)), Report(
+            covered, reserves = _covering(state, sets, verdicts, live.sources)
+            out += [_Proposal("6", request, fork, covered, reserves=reserves), Report(
                 "other-move", f"Arch moved what live set {live.set} depends on",
                 f"Live set {live.set} is unsatisfied in [extra], outside its Qt and Plasma "
                 "series pins:\n" + "\n".join(f"- {dep}" for dep in unsatisfied)
@@ -903,8 +913,8 @@ def _recoveries(state: WatchState, sets: list[Manifest], verdicts: dict, pending
         if pending and live is not None and same_sources(c, live) and _fork_order(c, live) > 0:
             deferred = _deferral(live)
         request = _candidate_request(sources)
-        proposal = _Proposal("7", request, fork, _covering(state, sets, verdicts, sources),
-                             deferred)
+        covered, reserves = _covering(state, sets, verdicts, sources)
+        proposal = _Proposal("7", request, fork, covered, deferred, reserves)
         out.append(proposal)
         if proposal.covered is None and proposal.inputs not in relinked:
             out.append(Report(
@@ -979,9 +989,12 @@ def _record_moves(state: WatchState, sets: list[Manifest], verdicts: dict, rebui
                and (target == "testing" or not _gapped(h, state.extra_versions))]
     request = _candidate_request(live.sources, target)
     holder = max(holders, key=lambda h: h.set) if holders else None
-    out: list = [_Proposal("7a", request, fork,
-                           None if holder is None else f"set {holder.set} holds the move")]
     waiting = [h for h in holders if not _approved(verdicts, h)]
+    # R68: only holders awaiting their lane keep the database; an approved one is promoted from
+    # its artifact.
+    out: list = [_Proposal("7a", request, fork,
+                           None if holder is None else f"set {holder.set} holds the move",
+                           reserves=holder is not None and len(waiting) == len(holders))]
     if holder is not None and not waiting:
         return _Record(out, True, frozenset())
     kwin = live.sources.kwin
@@ -1049,8 +1062,9 @@ def _discoveries(state: WatchState, sets: list[Manifest], verdicts: dict, pendin
                 == tuple(getattr(live.sources, n).commit
                          for n in ("kwin", "plasma_fusion", "recipes"))):
             deferred = _deferral(live)
-        out.append(_Proposal("8", _candidate_request(sources, target), fork,
-                             _covering(state, sets, verdicts, sources), deferred))
+        covered, reserves = _covering(state, sets, verdicts, sources)
+        out.append(_Proposal("8", _candidate_request(sources, target), fork, covered, deferred,
+                             reserves))
     return out
 
 
@@ -1151,9 +1165,11 @@ def _before(a: _Proposal, b: _Proposal) -> int:
 def _schedule(state: WatchState, items: list) -> list[Action]:
     """Rule 8a, then rule 9. Proposals of the same three commits and both tags are one request,
     at the highest-priority rule's target (recovery before discovery), covered only when each
-    rule finds it covered. Per candidates database the winner is chosen before coverage and
-    rule 9 among proposals not deferred. Nothing is built there while a run holds it, or when the
-    winner is covered or backing off: the rest never falls through. Rule 9 filters the winner.
+    rule finds it covered. Per candidates database the winner is chosen before rule 9 among
+    proposals not deferred, skipping only those covered by an approved set, which needs no place
+    in the database (R68). Nothing is built there while a run holds it, or when the winner is
+    covered by a set awaiting its lane or is backing off: the rest never falls through. Rule 9
+    filters the winner.
     The Build, or rule 9's report, stands where its request was first proposed. Each request
     delayed that is not covered is listed in Report(deferred-<db>)."""
     groups: dict[tuple, list[_Proposal]] = {}
@@ -1165,15 +1181,17 @@ def _schedule(state: WatchState, items: list) -> list[Action]:
         lead = min(proposals, key=lambda p: (_PRIORITY[p.rule], p.rule != "7"))
         covered = None if any(p.covered is None for p in proposals) else lead.covered
         deferred = lead.deferred if all(p.deferred for p in proposals) else None
-        leads.append(_Proposal(lead.rule, lead.request, lead.fork, covered, deferred))
+        reserves = covered is not None and any(p.reserves for p in proposals)
+        leads.append(_Proposal(lead.rule, lead.request, lead.fork, covered, deferred, reserves))
     outcome: dict[tuple, Action | None] = {}
     deferrals: list[Action] = []
     reserved = _reserved(state)
     for db in (DB_CANDIDATES, DB_BETA):
         mine = sorted((p for p in leads if candidate_db(p.request.target) == db),
                       key=cmp_to_key(_before))
-        eligible = [p for p in mine if p.deferred is None]
-        winner = eligible[0] if eligible else None
+        # R68: a request covered without reserving needs nothing: fall through past it.
+        winner = next((p for p in mine if p.deferred is None
+                       and (p.covered is None or p.reserves)), None)
         runs = reserved.get(db, [])
         if runs:
             title = winner.request.title() if winner is not None else None

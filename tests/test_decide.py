@@ -2170,6 +2170,70 @@ class DecideTest(unittest.TestCase):
                            KW, KWIN, ARCH, description="set=160")
         self.assertEqual(self.decided(held), [reported("relane-158"), DEFERRED])
 
+    def test_approved_cover_does_not_reserve_its_database(self):
+        # R68: a covered winner holds its database only while the set covering it is current and
+        # unapproved, awaiting its lane. An approved set can be promoted from its artifact (R7),
+        # so the next request for that database is built.
+        live = no_candidates(base(LIVE))
+        branch = built(discovered("v6.8.5-pf1", K3))
+
+        def with_lane(s: WatchState, number: int, commit: str = KWIN) -> WatchState:
+            return with_status(s, KW, commit, ARCH, description=f"set={number}")
+
+        # Rule 7a: 161 holds live's testing-only record move, built ahead in testing.
+        moving = with_branch(move_in_testing(live), "candidate/6.8.5-pf1", K3)
+        for current in (True, False):
+            with self.subTest("approved holder", current=current):
+                state = with_lane(with_candidate(moving, holder(161), current=current), 161)
+                self.assertEqual(self.decided(state), [branch])
+        waiting = with_candidate(moving, holder(161), current=True)
+        self.assertEqual(self.decided(waiting), [MOVE, DEFERRED])
+        body = self.report(waiting, f"deferred-{DB_CANDIDATES}").body
+        self.assertIn("v6.8.5-pf1", body)
+        self.assertIn("set 161", body)
+        # An approved holder beside a current one still awaiting its lane: the approved one
+        # covers the move, and the branch is built.
+        both = with_candidate(with_candidate(moving, holder(161), current=True), holder(162))
+        self.assertEqual(self.decided(with_lane(both, 162)), [MOVE, branch])
+
+        # Rule 2a: current 160 links what [extra] has moved past; 161, its relink, covers it.
+        relinked = with_branch(live, "candidate/6.8.5-pf1", K3)
+        c160 = renumbered(snapshot(), 160, {"linked.kconfig": "6.31.0"})
+        c161 = renumbered(snapshot(), 161, {"target": "extra"})
+        approved = with_lane(with_candidate(with_candidate(relinked, c160, current=True), c161),
+                             161)
+        self.assertEqual(self.decided(approved), [branch])
+        lane_waits = with_lane(with_candidate(with_candidate(relinked, c160), c161, current=True),
+                               160)
+        self.assertEqual(self.decided(lane_waits), [DEFERRED])
+
+        # Rules 7 and 8: A's expired set 158 is covered by 162, built in testing and waiting for
+        # [extra] (it links kconfig 6.33.0). B is a green branch of an older fork.
+        a = retagged(renumbered(snapshot(), 158), K4, "v6.8.6-pf1")
+        a162 = renumbered(a, 162, {"linked.kconfig": "6.33.0"})
+        s = with_tag(with_candidate(live, a, available=False), KW, "v6.8.6-pf1", K4)
+        s = with_status(with_branch(s, "candidate/6.8.5-pf1", K3), KW, K4, FED)
+        self.assertEqual(self.decided(with_lane(with_candidate(s, a162), 162, K4)), [branch])
+        self.assertEqual(self.decided(with_candidate(s, a162, current=True)), [DEFERRED])
+        # Covered both by an approved set and, earlier in number, by a current one awaiting its
+        # lane: the approved one decides.
+        a161 = renumbered(a, 161, {"linked.kconfig": "6.33.0"})
+        two = with_candidate(with_candidate(s, a161, current=True), a162)
+        self.assertEqual(self.decided(two), [DEFERRED])
+        self.assertEqual(self.decided(with_lane(two, 162, K4)), [branch])
+        # Current and approved does not reserve either.
+        self.assertEqual(self.decided(with_lane(two, 161, K4)), [branch])
+
+        # Rule 6: live's other move, covered by 161 built against [extra] and awaiting its lane,
+        # keeps the database (approved, 161 would be promoted instead: R61).
+        other = replace(with_branch(live, "candidate/6.8.5-pf1", K3),
+                        live_resolution=Resolution(False, ["libinput.so=10-64"]))
+        lane_runs = with_candidate(other, renumbered(snapshot(), 161, {"target": "extra"}),
+                                   current=True)
+        self.assertEqual(self.decided(lane_runs), [reported("other-move"), DEFERRED])
+        self.assertEqual(self.decided(other), [built(candidate_request(live.live)),
+                                               reported("other-move"), DEFERRED])
+
     def test_a_set_whose_promotion_was_refused_covers_nothing(self):
         # R67: while promote-refused-<set> is open the set covers no request of rules 6, 7 and 8.
         s = with_branch(base(LIVE), "candidate/6.8.5-pf1", K3)
