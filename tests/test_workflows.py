@@ -753,6 +753,34 @@ def run_name(inputs: dict[str, str]) -> str:
     return EXPRESSION.sub(value, str(doc["run-name"]))
 
 
+# A program started as python rather than python3 (python3, python-yaml and PYTHONPATH do not
+# match).
+BARE_PYTHON = re.compile(r"(?<![\w.-])python(?![\w.-])")
+
+
+def check_runner_python(workflows, expected=None):
+    """Steps on the ubuntu runner (a job without a container) start python3, never python,
+    directly or through this repository's shell programs they run (R73). A podman run line runs
+    its program in the container, which is not followed."""
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if "container" in job or "uses" in job:
+            continue
+        examined.add((wf.name, job_id))
+        scripts = "\n".join(script(s) for s in job.get("steps") or [])
+        scripts = "\n".join(line for line in scripts.splitlines() if "podman run" not in line)
+        programs, _ = run_through(scripts)
+        texts = {"a step": scripts}
+        texts |= {name: (ROOT / name).read_text() for name in sorted(programs)
+                  if name.endswith(".sh")}
+        for where, text in texts.items():
+            code = "\n".join(line for line in text.splitlines()
+                             if not line.lstrip().startswith("#"))
+            if BARE_PYTHON.search(code):
+                problems.append(f"{wf.name}: {job_id}: {where} runs python, not python3")
+    return examined, problems
+
+
 def show(test: str, examined) -> None:
     names = ", ".join(wf if job == "*" else f"{wf}:{job}" for wf, job in sorted(examined))
     names = names or "none"
@@ -823,6 +851,23 @@ class WorkflowTest(unittest.TestCase):
     def test_run_name_has_defaults(self):
         # The watch reads a request back from the run's name (Task 11, rule 9).
         self.run_check(check_run_name)
+
+    def test_steps_on_the_runner_call_python3(self):
+        # R73: python on the ubuntu runner is only an optional alias; python3 is always there.
+        # The report jobs reach bin/report.sh through their steps.
+        examined, problems = check_runner_python(load_workflows())
+        show(self._testMethodName, examined)
+        self.assertEqual(problems, [])
+        self.assertLessEqual({("build.yml", "report"), ("watch.yml", "dispatch"),
+                              ("watch.yml", "report")}, examined)
+        self.assertIn("bin/report.sh", run_through("python3 -P bin/watch.py report")[0])
+        for text, found in (("python x.py", 1), ("python3 x.py", 0), ("bin/report.sh open k", 0),
+                            ("podman run img python x.py", 0)):
+            with self.subTest(text):
+                step = f"jobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {text}\n"
+                self.assertEqual(len(check_runner_python([parse("x.yml", step)])[1]), found)
+        inside = "jobs:\n  j:\n    container: img\n    steps:\n      - run: python x.py\n"
+        self.assertEqual(check_runner_python([parse("x.yml", inside)]), (set(), []))
 
     def test_check_names_run_on_every_pull_request(self):
         found = {wf.name: wf.doc for wf in load_workflows()}
@@ -1625,7 +1670,8 @@ CHECK_OUTPUTS = ("decision", "builds", "promote", "first-promote", "approval")
 # Each job: what it needs, its permissions, its environment and whether it runs in image.ref's
 # container (pacman for the probes and repo-add).
 WATCH_JOBS = {
-    "check": ([], {"contents": "read", "actions": "read"}, None, True),
+    # issues: read for gather's open reports: every scope not listed is none (R73).
+    "check": ([], {"contents": "read", "actions": "read", "issues": "read"}, None, True),
     "dispatch": (["check"], {"contents": "read", "actions": "write"}, None, False),
     "promote": (["check"], {"contents": "write", "attestations": "read", "actions": "read"},
                 ENVIRONMENT, True),
@@ -1787,7 +1833,7 @@ class WatchWorkflowTest(unittest.TestCase):
         decision = "${{ needs.check.outputs.decision }}"
         dispatch = self.step("dispatch", "dispatch")
         self.assertEqual(dispatch["env"], {"GH_TOKEN": JOB_TOKEN, "DECISION": decision})
-        self.assertEqual(normalised(dispatch["run"]), "python -P bin/watch.py dispatch")
+        self.assertEqual(normalised(dispatch["run"]), "python3 -P bin/watch.py dispatch")
         report = self.step("report", "report")
         self.assertEqual(report["env"], {
             "GH_TOKEN": JOB_TOKEN, "DECISION": decision,
@@ -1795,7 +1841,7 @@ class WatchWorkflowTest(unittest.TestCase):
             "PROMOTE_STATUS": "${{ needs.promote.outputs.promote-status }}",
             "LIVE_STATUS": "${{ needs.promote.outputs.live-status }}",
             "PREVIOUS": "${{ needs.promote.outputs.previous }}"})
-        self.assertEqual(normalised(report["run"]), "python -P bin/watch.py report")
+        self.assertEqual(normalised(report["run"]), "python3 -P bin/watch.py report")
         promote = self.jobs["promote"]
         self.assertEqual(promote["outputs"], {
             "promote-status": "${{ steps.promote.outputs.status }}",

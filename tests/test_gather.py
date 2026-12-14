@@ -901,6 +901,12 @@ class GatherTest(GatherCase):
         w.runs = [dict(newer, status="completed", conclusion="failure"), older]
         self.assertEqual(summary(decide(self.gather())), [])
 
+    def test_open_reports_read_back_a_series_key(self):
+        # R72: decide's held-series-<a.b> carries a dot; its issue's marker is read back.
+        self.put_live(self.l157, 157)
+        self.world.issues = [issue(9, "held-series-6.9")]
+        self.assertEqual(self.gather().open_reports, {"held-series-6.9"})
+
     def test_live_previous_is_read_for_a_rebuild(self):
         # live_previous is the newest live release below live, read only when live is a Qt
         # rebuild: decide reads it for rule 4's report alone.

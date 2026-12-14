@@ -4,4 +4,4 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-PYTHONPATH="$root" exec python -P -m arch_repo.github "$@"
+PYTHONPATH="$root" exec python3 -P -m arch_repo.github "$@"

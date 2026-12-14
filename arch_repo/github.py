@@ -399,7 +399,7 @@ def candidates(args) -> None:
 
 
 def report(args) -> None:
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.key):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", args.key):
         raise ValueError("invalid report key")
     marker = f"<!-- arch-repo:{args.key} -->"
     base = f"repos/{args.repo}"

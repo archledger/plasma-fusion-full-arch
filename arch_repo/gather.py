@@ -77,7 +77,7 @@ RECORDS = "packaging/arch/full-repo/records.tsv"
 FORK_CI = "fork-ci.yml"  # archledger/kwin's workflow "fork CI"
 LANES = (ARCH_LANE, FEDORA_LANE)
 _SET_FILE = re.compile(r"set-([1-9][0-9]*)\.json")
-_MARKER = re.compile(r"<!-- arch-repo:([a-z0-9][a-z0-9-]*) -->")  # github.report's first line
+_MARKER = re.compile(r"<!-- arch-repo:([a-z0-9][a-z0-9.-]*) -->")  # github.report's first line
 
 
 def state(now: datetime, first_promote: int | None) -> WatchState:

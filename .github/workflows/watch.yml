@@ -53,6 +53,7 @@ jobs:
     permissions:
       contents: read
       actions: read # build.yml's runs and each set's artifact by ID
+      issues: read # the watch's open reports
     outputs:
       decision: ${{ steps.decide.outputs.decision }}
       builds: ${{ steps.decide.outputs.builds }}
@@ -95,7 +96,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DECISION: ${{ needs.check.outputs.decision }}
-        run: python -P bin/watch.py dispatch
+        run: python3 -P bin/watch.py dispatch
 
   promote:
     name: "promote"
@@ -230,4 +231,4 @@ jobs:
           PROMOTE_STATUS: ${{ needs.promote.outputs.promote-status }}
           LIVE_STATUS: ${{ needs.promote.outputs.live-status }}
           PREVIOUS: ${{ needs.promote.outputs.previous }}
-        run: python -P bin/watch.py report
+        run: python3 -P bin/watch.py report

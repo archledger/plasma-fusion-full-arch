@@ -63,3 +63,17 @@ test "$(grep -c '^POST .*/issues/42/comments$' "$GH_LOG")" = 1
 bash bin/report.sh resolve "$key"
 test "$(grep -c '^POST .*/issues/42/comments$' "$GH_LOG")" = 1
 echo "  OK unchanged and repeated resolution are silent; resolve comments and closes"
+
+# R72: decide's series key carries a dot (held-series-6.9). It opens, is found again by its marker
+# (an unchanged report changes nothing) and resolves.
+rm -f "$ISSUE"
+: >"$GH_LOG"
+key=held-series-6.9
+bash bin/report.sh open "$key" 'Plasma 6.9 is held' "$body"
+grep -Fq "<!-- arch-repo:$key -->" "$ISSUE"
+bash bin/report.sh open "$key" 'Plasma 6.9 is held' "$body"
+test "$(grep -c '^POST .*/issues$' "$GH_LOG")" = 1
+if grep -q '^PATCH' "$GH_LOG"; then exit 1; fi
+bash bin/report.sh resolve "$key"
+grep -Fq '"state": "closed"' "$ISSUE"
+echo "  OK a key with a dot (held-series-6.9) opens, is found again and resolves"
