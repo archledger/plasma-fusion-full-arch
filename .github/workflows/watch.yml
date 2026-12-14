@@ -1,0 +1,234 @@
+# SPDX-FileCopyrightText: 2026 Wisbendji Fimerlus <archledger236@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# The watch (Task 11): every hour it reads Arch, GitHub and the candidate sets, decides, and acts.
+# bin/watch.py runs each job's step; arch_repo/gather.py reads and arch_repo/decide.py decides.
+#
+# - check: on main only (abandoned-sets.json is read from this checkout), read-only, no
+#   environment and no key. It writes the decision JSON to its outputs and its summary.
+# - dispatch: gh workflow run build.yml on main once per Build, the inputs through env.
+# - promote: only for a Promote, in repo-signing under arch-repo-publish. bin/promote.sh checks
+#   everything again before the key is touched; only its step gets ARCH_REPO_SIGNING_KEY, which
+#   it hands to sign-set.sh alone. bin/publish-live.sh runs only after promote.sh exits 0, with
+#   the arguments promote.sh wrote (--first or --previous P) and the token, never the key.
+# - report: the decision's reports and resolutions (bin/report.sh), and promote-refused-<set> or
+#   publish-live-<set> for the promote job's outcome.
+#
+# Without live, nothing is promoted unless the owner names the first set (the first live
+# publication needs the owner's approval):
+#
+#   gh workflow run watch.yml -R archledger/plasma-fusion-full-arch -f promote_set=<N>
+
+name: watch
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      promote_set:
+        description: "The first live set N, the owner's explicit choice (empty: none)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One watch at a time: two could request the same build or open the same issue twice.
+concurrency:
+  group: arch-repo-watch
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: "check"
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: "docker.io/library/archlinux@sha256:\
+      0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917"
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      actions: read # build.yml's runs and each set's artifact by ID
+      issues: read # the watch's open reports
+    outputs:
+      decision: ${{ steps.decide.outputs.decision }}
+      builds: ${{ steps.decide.outputs.builds }}
+      promote: ${{ steps.decide.outputs.promote }}
+      first-promote: ${{ steps.decide.outputs.first-promote }}
+      approval: ${{ steps.decide.outputs.approval }}
+    steps:
+      - name: Install the Arch tools (pacman for the probes)
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg python >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Gather and decide
+        id: decide
+        env:
+          FIRST_PROMOTE: ${{ inputs.promote_set }}
+          GH_TOKEN: ${{ github.token }}
+        run: python -P bin/watch.py check
+
+  dispatch:
+    name: "dispatch"
+    needs: check
+    if: needs.check.outputs.builds != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # gh workflow run build.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Request each build
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECISION: ${{ needs.check.outputs.decision }}
+        run: python3 -P bin/watch.py dispatch
+
+  promote:
+    name: "promote"
+    needs: check
+    if: needs.check.outputs.promote != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    container: "docker.io/library/archlinux@sha256:\
+      0324bd70c1c4b19f8fbaf4e3e288445ca85fda2b511567e8696e6c395e6c6917"
+    defaults:
+      run:
+        shell: bash
+    environment: repo-signing
+    # Held from promote.sh's checks through publish-live.sh: no other publication changes live in
+    # between.
+    concurrency:
+      group: arch-repo-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write # publish-live.sh publishes the live release
+      attestations: read # promote.sh runs verify-provenance.sh
+      actions: read # promote.sh reads the set's artifact by ID and its run attempt (R8)
+    outputs:
+      promote-status: ${{ steps.promote.outputs.status }}
+      live-status: ${{ steps.publish-live.outputs.status }}
+      previous: ${{ steps.publish-live.outputs.previous }}
+    env:
+      SET: ${{ needs.check.outputs.promote }}
+      FIRST_PROMOTE: ${{ needs.check.outputs.first-promote }}
+      AFILE: /tmp/arch-repo-approval.json
+      PUBLISH_ARGS: /tmp/arch-repo-publish-args
+      SIGNED_DIR: /tmp/arch-repo-signed
+    steps:
+      - name: Require one set number, and the owner's first selection only of that set
+        id: validate
+        run: |
+          set -euo pipefail
+          if ! [[ $SET =~ ^[1-9][0-9]*$ && ( -z $FIRST_PROMOTE || $FIRST_PROMOTE = "$SET" ) ]]
+          then
+            echo 'Expected one set number, and promote_set only for that set' >&2
+            exit 2
+          fi
+
+      - name: Install the Arch tools (pacman for the probes and repo-add)
+        run: pacman -Syu --noconfirm --needed git github-cli gnupg python >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: The watch's approval evidence, which promote.sh checks against fresh statuses
+        id: approval
+        env:
+          APPROVAL: ${{ needs.check.outputs.approval }}
+        run: printf '%s\n' "$APPROVAL" >"$AFILE"
+
+      - name: Check everything again and sign (bin/promote.sh, the only step with the key)
+        id: promote
+        env:
+          ARCH_REPO_SIGNING_KEY: ${{ secrets.ARCH_REPO_SIGNING_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Builtins only besides promote.sh: no other program starts with the key in its
+          # environment. promote.sh takes the key out of its own before anything else runs.
+          first=()
+          if [ -n "$FIRST_PROMOTE" ]; then first=(--first-promote "$FIRST_PROMOTE"); fi
+          status=0
+          bin/promote.sh --repo "$GITHUB_REPOSITORY" --set "$SET" --keys-dir keys \
+            --approval "$AFILE" "${first[@]}" --publish-args "$PUBLISH_ARGS" "$SIGNED_DIR" ||
+            status=$?
+          # The report job words its issue by this status: the runner keeps a failed step's
+          # outputs.
+          echo "status=$status" >>"$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Publish the signed set as the latest live release
+        id: publish-live
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # promote.sh wrote the arguments that match its signing (R46): --first for the owner's
+          # first selection, else --previous P, the live set it verified under this lock.
+          line=$(<"$PUBLISH_ARGS")
+          want='^--previous [1-9][0-9]*$'
+          if [ -n "$FIRST_PROMOTE" ]; then want='^--first$'; fi
+          if ! [[ $line =~ $want ]]; then
+            echo "promote.sh's publish arguments do not match the owner's selection" >&2
+            echo "status=2" >>"$GITHUB_OUTPUT"
+            exit 2
+          fi
+          read -r -a args <<<"$line"
+          echo "previous=${args[1]-}" >>"$GITHUB_OUTPUT"
+          status=0
+          bin/publish-live.sh --repo "$GITHUB_REPOSITORY" --keys-dir keys "${args[@]}" \
+            "$SIGNED_DIR" || status=$?
+          echo "status=$status" >>"$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Summary (what each exit status means)
+        id: summary
+        if: ${{ !cancelled() }}
+        env:
+          PROMOTE_STATUS: ${{ steps.promote.outputs.status }}
+          LIVE_STATUS: ${{ steps.publish-live.outputs.status }}
+          PREVIOUS: ${{ steps.publish-live.outputs.previous }}
+        run: python -P bin/watch.py outcome >>"$GITHUB_STEP_SUMMARY"
+
+  report:
+    name: "report"
+    needs: [check, promote]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write # one issue per report key (bin/report.sh)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Open, update and resolve the watch's issues
+        id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DECISION: ${{ needs.check.outputs.decision }}
+          SET: ${{ needs.check.outputs.promote }}
+          PROMOTE_STATUS: ${{ needs.promote.outputs.promote-status }}
+          LIVE_STATUS: ${{ needs.promote.outputs.live-status }}
+          PREVIOUS: ${{ needs.promote.outputs.previous }}
+        run: python3 -P bin/watch.py report

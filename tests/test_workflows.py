@@ -27,9 +27,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_DIR = ROOT / ".github" / "workflows"
 
-# The jobs that must exist, by workflow file. watch.yml gains check, dispatch, promote and report.
+# The jobs that must exist, by workflow file.
 EXPECTED_JOBS: dict[str, tuple[str, ...]] = {
     "build.yml": ("build", "attest", "verify-set", "publish-throwaway", "publish-repo", "report"),
+    "watch.yml": ("check", "dispatch", "promote", "report"),
 }
 
 # The kind of each job named above, by job name, for the job tests' non-vacuity rule.
@@ -146,7 +147,41 @@ RUNNER_TOKEN = re.compile(r"ACTIONS_|GITHUB_TOKEN|\*")
 # A name read from a variable cannot be checked, so it is refused too.
 COMPUTED_NAME = re.compile(r"[$`]")
 RUN_NAME_PARTS = ("inputs.recipes_commit || 'default'", "inputs.expect || '-'",
-                  "inputs.signing")
+                  "inputs.signing", "inputs.kwin_tag || '-'", "inputs.pf_tag || '-'",
+                  "inputs.live_set || '-'")
+# An expression of build.yml's run-name: an input, or an input with the text used when it is empty.
+RUN_NAME_VALUE = re.compile(r"inputs\.([a-z_]+)(?: \|\| '([^']*)')?")
+# What a job runs through this repository's programs, for the permission test: a script's
+# bin/NAME and python -m arch_repo.MODULE, and a module's ROOT / "bin/NAME". Comment lines are
+# skipped, and a docstring that only names a program runs nothing.
+SCRIPT_CALL = re.compile(r"(?<![\w.-])bin/([\w.-]+\.(?:sh|py))\b")
+MODULE_RUN = re.compile(r"-m\s+arch_repo\.(\w+)")
+PYTHON_CALL = re.compile(r"""\bROOT\s*/\s*["']bin/([\w.-]+)["']""")
+# Reading a run, its attempts or an artifact needs actions: read: gh in a script, gh or api() in a
+# module.
+ACTIONS_READ = re.compile(r"\bgh\s+(?:run\s+download|api\b[^\n]*actions/runs/)"
+                          r"""|\b(?:gh\("api",\s*|api\()f?["']repos/[^"'\n]*/actions/"""
+                          r"(?:runs|artifacts)/")
+
+
+def run_through(scripts: str) -> tuple[set[str], str]:
+    """The programs of this repository that SCRIPTS run, directly or through each other, and the
+    code of SCRIPTS and of each of them (bin/promote.sh's checks are arch_repo/promote.py)."""
+    found, code, todo = set(), [], [("sh", scripts)]
+    while todo:
+        kind, text = todo.pop()
+        lines = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        code.append(lines)
+        if kind == "sh":
+            names = [f"bin/{name}" for name in SCRIPT_CALL.findall(lines)]
+            names += [f"arch_repo/{module}.py" for module in MODULE_RUN.findall(lines)]
+        else:
+            names = [f"bin/{name}" for name in PYTHON_CALL.findall(lines)]
+        for name in names:
+            if name not in found and (ROOT / name).is_file():
+                found.add(name)
+                todo.append(("py" if name.endswith(".py") else "sh", (ROOT / name).read_text()))
+    return found, "\n".join(code)
 
 
 class Workflow(NamedTuple):
@@ -691,6 +726,61 @@ def check_run_name(workflows, expected=None):
     return set(), [f"{BUILD_WORKFLOW} is missing"]
 
 
+def dispatch_inputs(doc: dict) -> dict:
+    return doc.get("on", doc.get(True))["workflow_dispatch"]["inputs"]
+
+
+def run_name(inputs: dict[str, str]) -> str:
+    """build.yml's run-name as GitHub writes it for a dispatch with INPUTS (test_decide reads
+    it back). An input not sent has its default, and `X || 'text'` is text when X is empty. The
+    test fails on an expression of another form, an unknown input or a missing required one,
+    which GitHub refuses."""
+    doc = next(wf.doc for wf in load_workflows() if wf.name == BUILD_WORKFLOW)
+    declared = dispatch_inputs(doc)
+    if set(inputs) - set(declared):
+        raise AssertionError(f"build.yml has no input {sorted(set(inputs) - set(declared))}")
+    missing = [k for k, v in declared.items() if v.get("required") and k not in inputs]
+    if missing:
+        raise AssertionError(f"GitHub refuses a dispatch without {missing}")
+
+    def value(m: re.Match) -> str:
+        found = RUN_NAME_VALUE.fullmatch(normalised(m.group(1)))
+        if found is None or found[1] not in declared:
+            raise AssertionError(f"the test cannot evaluate ${{{{ {m.group(1)} }}}}")
+        text = inputs.get(found[1], declared[found[1]].get("default", ""))
+        return text or found[2] or ""
+
+    return EXPRESSION.sub(value, str(doc["run-name"]))
+
+
+# A program started as python rather than python3 (python3, python-yaml and PYTHONPATH do not
+# match).
+BARE_PYTHON = re.compile(r"(?<![\w.-])python(?![\w.-])")
+
+
+def check_runner_python(workflows, expected=None):
+    """Steps on the ubuntu runner (a job without a container) start python3, never python,
+    directly or through this repository's shell programs they run (R73). A podman run line runs
+    its program in the container, which is not followed."""
+    examined, problems = set(), []
+    for wf, job_id, job in jobs(workflows):
+        if "container" in job or "uses" in job:
+            continue
+        examined.add((wf.name, job_id))
+        scripts = "\n".join(script(s) for s in job.get("steps") or [])
+        scripts = "\n".join(line for line in scripts.splitlines() if "podman run" not in line)
+        programs, _ = run_through(scripts)
+        texts = {"a step": scripts}
+        texts |= {name: (ROOT / name).read_text() for name in sorted(programs)
+                  if name.endswith(".sh")}
+        for where, text in texts.items():
+            code = "\n".join(line for line in text.splitlines()
+                             if not line.lstrip().startswith("#"))
+            if BARE_PYTHON.search(code):
+                problems.append(f"{wf.name}: {job_id}: {where} runs python, not python3")
+    return examined, problems
+
+
 def show(test: str, examined) -> None:
     names = ", ".join(wf if job == "*" else f"{wf}:{job}" for wf, job in sorted(examined))
     names = names or "none"
@@ -762,6 +852,23 @@ class WorkflowTest(unittest.TestCase):
         # The watch reads a request back from the run's name (Task 11, rule 9).
         self.run_check(check_run_name)
 
+    def test_steps_on_the_runner_call_python3(self):
+        # R73: python on the ubuntu runner is only an optional alias; python3 is always there.
+        # The report jobs reach bin/report.sh through their steps.
+        examined, problems = check_runner_python(load_workflows())
+        show(self._testMethodName, examined)
+        self.assertEqual(problems, [])
+        self.assertLessEqual({("build.yml", "report"), ("watch.yml", "dispatch"),
+                              ("watch.yml", "report")}, examined)
+        self.assertIn("bin/report.sh", run_through("python3 -P bin/watch.py report")[0])
+        for text, found in (("python x.py", 1), ("python3 x.py", 0), ("bin/report.sh open k", 0),
+                            ("podman run img python x.py", 0)):
+            with self.subTest(text):
+                step = f"jobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: {text}\n"
+                self.assertEqual(len(check_runner_python([parse("x.yml", step)])[1]), found)
+        inside = "jobs:\n  j:\n    container: img\n    steps:\n      - run: python x.py\n"
+        self.assertEqual(check_runner_python([parse("x.yml", inside)]), (set(), []))
+
     def test_check_names_run_on_every_pull_request(self):
         found = {wf.name: wf.doc for wf in load_workflows()}
         for file, names in CHECK_NAMES.items():
@@ -776,6 +883,38 @@ class WorkflowTest(unittest.TestCase):
             filters = set(on["pull_request"] or {})
             self.assertEqual(filters & {"paths", "paths-ignore", "branches", "branches-ignore",
                                         "types"}, set(), file)
+
+
+class RunNameTest(unittest.TestCase):
+    """The run's name is the whole request, which the watch reads back (Task 11, R18, rule 9)."""
+
+    def setUp(self):
+        self.doc = next(wf.doc for wf in load_workflows() if wf.name == BUILD_WORKFLOW)
+        self.declared = dispatch_inputs(self.doc)
+
+    def test_run_name_names_every_input_once(self):
+        names = [m[1] for m in (RUN_NAME_VALUE.fullmatch(normalised(e))
+                                for e in EXPRESSION.findall(str(self.doc["run-name"]))) if m]
+        self.assertEqual(len(names), len(EXPRESSION.findall(str(self.doc["run-name"]))))
+        self.assertEqual(sorted(names), sorted(self.declared))
+
+    def test_unsent_and_blank_inputs_read_alike(self):
+        # GitHub omits an unsent input whose default is "" (R26). Each optional input renders as
+        # its placeholder either way, so the title's words stay single-spaced and in place.
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        required = dict(kind="candidate", target="testing", signing="repo",
+                        kwin_tag="v6.8.5-pf1", kwin_commit=sha, pf_commit=sha)
+        self.assertEqual(set(required), {k for k, v in self.declared.items()
+                                         if v.get("required")})
+        title = run_name(required)
+        self.assertEqual(title, f"candidate testing repo kwin v6.8.5-pf1 {sha} pf - {sha} "
+                                "recipes default live - expect -")
+        optional = sorted(set(self.declared) - set(required))
+        self.assertEqual(optional, ["expect", "live_set", "pf_tag", "recipes_commit"])
+        for name in optional:
+            with self.subTest(name):
+                self.assertEqual(self.declared[name].get("default"), "")
+                self.assertEqual(run_name(required | {name: ""}), title)
 
 
 # Running a job's steps as GitHub runs them, for the rebuild path's ordering test.
@@ -1220,17 +1359,38 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                     self.assertIn("--key-env ARCH_REPO_SIGNING_KEY", sign["run"])
 
     def test_signing_jobs_can_read_what_they_verify(self):
+        # Followed through the programs a job runs: watch.yml's promote job runs promote.sh,
+        # whose checks read the set's artifact by ID and its run attempt and run
+        # verify-provenance.sh (R8).
         self.job(VERIFY)
+        through_promote = None
         for wf, name, job in jobs(self.workflows):
             if environment_name(job) != ENVIRONMENT and (wf.name, name) != (BUILD_WORKFLOW, VERIFY):
                 continue
             self.examined.add((wf.name, name))
-            scripts = "\n".join(script(step) for step in job["steps"])
+            programs, code = run_through("\n".join(script(step) for step in job["steps"]))
             perms = job.get("permissions") or {}
-            if "verify-provenance.sh" in scripts:
+            if "bin/verify-provenance.sh" in programs:
                 self.assertEqual(perms.get("attestations"), "read", name)
-            if re.search(r"\bgh\s+(?:run\s+download|api\b[^\n]*actions/runs/)", scripts):
+            if ACTIONS_READ.search(code):
                 self.assertEqual(perms.get("actions"), "read", name)
+            if (wf.name, name) == ("watch.yml", "promote"):
+                through_promote = programs, code
+        self.assertIsNotNone(through_promote, "watch.yml: promote was not examined")
+        programs, code = through_promote
+        self.assertLessEqual({"bin/promote.sh", "arch_repo/promote.py", "bin/verify-provenance.sh",
+                              "bin/sign-set.sh", "bin/publish-live.sh"}, programs)
+        self.assertRegex(code, ACTIONS_READ)
+
+    def test_run_through_follows_only_what_runs(self):
+        programs, _ = run_through("bin/sign-set.sh --db x")
+        # livegate.py names bin/promote.sh in its docstring; sign-set.sh runs neither it nor
+        # anything that reads runs or artifacts.
+        self.assertIn("arch_repo/livegate.py", programs)
+        self.assertNotIn("bin/promote.sh", programs)
+        programs, code = run_through("# bin/promote.sh\necho done")
+        self.assertEqual(programs, set())
+        self.assertIsNone(ACTIONS_READ.search(code))
 
     def test_live_set_is_an_input_of_rebuilds_only(self):
         # R28: a string input, default "", so GitHub omits it when unsent (R26); the build job
@@ -1270,6 +1430,11 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
             if (wf.name, name) != (BUILD_WORKFLOW, "publish-repo"):
                 text = "\n".join(script(s) for s in job.get("steps") or [])
                 for word in ("check-rebuild.sh", "--live-baseline", "publish-live.sh"):
+                    if (wf.name, name, word) == ("watch.yml", "promote", "publish-live.sh"):
+                        # A promotion's publication (A5), under the same lock from promote.sh's
+                        # live check on (WatchWorkflowTest).
+                        self.assertEqual(job.get("concurrency"), PUBLISH_CONCURRENCY)
+                        continue
                     self.assertNotIn(word, text, f"{wf.name}: {name}")
         # Ordering: the check is the step right before signing; only the signing step sees
         # the key, and the check reads GitHub with the token.
@@ -1496,6 +1661,338 @@ if os.environ["FAIL_TAG"] == sys.argv[2]:
                         self.assertNotIn("failed.", text)
                     if status not in ("2", "5"):
                         self.assertNotIn("refused", got + text)
+
+
+# watch.yml: the hourly watch (bin/watch.py) and the owner's promote_set.
+WATCH_WORKFLOW = "watch.yml"
+CHECKOUT_PIN = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+CHECK_OUTPUTS = ("decision", "builds", "promote", "first-promote", "approval")
+# Each job: what it needs, its permissions, its environment and whether it runs in image.ref's
+# container (pacman for the probes and repo-add).
+WATCH_JOBS = {
+    # issues: read for gather's open reports: every scope not listed is none (R73).
+    "check": ([], {"contents": "read", "actions": "read", "issues": "read"}, None, True),
+    "dispatch": (["check"], {"contents": "read", "actions": "write"}, None, False),
+    "promote": (["check"], {"contents": "write", "attestations": "read", "actions": "read"},
+                ENVIRONMENT, True),
+    "report": (["check", "promote"], {"contents": "read", "issues": "write"}, None, False),
+}
+WATCH_CONDITIONS = {
+    "check": "github.ref == 'refs/heads/main'",
+    "dispatch": "needs.check.outputs.builds != '0'",
+    "promote": "needs.check.outputs.promote != ''",
+    "report": "${{ !cancelled() && needs.check.result == 'success' }}",
+}
+APPROVAL = json.dumps([{"repo": "archledger/kwin", "commit": "ab" * 20,
+                        "context": "full-profile/arch", "state": "success",
+                        "description": "set=160", "target_url": None,
+                        "created_at": "2026-12-12T12:00:00Z"}])
+# Stand-ins for promote.sh and publish-live.sh: each records its arguments and whether it saw the
+# key and the token. promote.sh writes STUB_LINE to its --publish-args file and exits
+# STUB_STATUS; publish-live.sh exits LIVE_STUB_STATUS.
+PROMOTE_STUB = """\
+#!/bin/bash
+printf '%s' "${0##*/}" >>"$CALLS"
+printf ' %s' "$@" >>"$CALLS"
+printf ' key=%s token=%s\\n' "${ARCH_REPO_SIGNING_KEY:+yes}" "${GH_TOKEN:+yes}" >>"$CALLS"
+if [ "${0##*/}" = promote.sh ]; then
+  if [ "$STUB_STATUS" = 0 ]; then
+    while [ $# -gt 0 ]; do
+      if [ "$1" = --publish-args ]; then printf '%s\\n' "$STUB_LINE" >"$2"; fi
+      shift
+    done
+  fi
+  exit "$STUB_STATUS"
+fi
+exit "$LIVE_STUB_STATUS"
+"""
+# First on PATH: records any program that starts with the key in its environment.
+SENTINEL = """\
+#!/bin/bash
+if [ -n "${ARCH_REPO_SIGNING_KEY+x}" ]; then echo "${0##*/}" >>"$LEAKS"; fi
+PATH=${PATH#*:} exec "${0##*/}" "$@"
+"""
+SENTINELS = ("python", "python3", "gh", "git", "gpg", "curl", "pacman", "cat", "sed", "grep",
+             "awk", "tr", "head", "tail", "env", "printf", "echo", "mktemp", "rm", "cp", "mv",
+             "ln", "chmod", "realpath", "dirname", "tee", "sh", "jq")
+OUTPUT_REF = re.compile(r"steps\.[\w-]+\.outputs\.[\w-]+")
+
+
+def run_steps(job: dict, root: Path, values: dict[str, str], env: dict[str, str],
+              actions: dict) -> tuple[list[str], subprocess.CompletedProcess | None, dict]:
+    """JOB's steps as GitHub runs them, with bash -eo pipefail in ROOT: after a failure only a
+    step with if: ${{ !cancelled() }} runs (any other if: fails the test). Each step's
+    GITHUB_OUTPUT becomes steps.<id>.outputs.<name>, empty until written. Returns the ids of the
+    steps that ran, the first failed run's result or None, and the job's outputs."""
+    values = {**values, **{ref: "" for ref in OUTPUT_REF.findall(json.dumps(job))}}
+    bash = shutil.which("bash")
+    job_env = {k: substitute(str(v), values) for k, v in (job.get("env") or {}).items()}
+    ran, failed = [], None
+    for i, step in enumerate(job["steps"]):
+        condition = normalised(str(step.get("if", "")))
+        if condition not in ("", "${{ !cancelled() }}"):
+            raise AssertionError(f"the test cannot evaluate if: {condition!r}")
+        if failed is not None and not condition:
+            continue
+        name = step.get("id") or step.get("name") or step.get("uses")
+        ran.append(name)
+        if "uses" in step:
+            actions[str(step["uses"]).split("@", 1)[0]](step)
+            continue
+        if script(step).lstrip().startswith("pacman -Syu "):
+            continue
+        output = Path(env["SCRATCH"]) / f"output-{i}"
+        step_env = {k: substitute(str(v), values) for k, v in (step.get("env") or {}).items()}
+        result = subprocess.run(
+            [bash, "--noprofile", "--norc", "-eo", "pipefail", "-c",
+             substitute(str(step["run"]), values)],
+            cwd=root, env={**job_env, **env, **step_env, "GITHUB_OUTPUT": str(output)},
+            capture_output=True, text=True)
+        if output.exists():
+            for line in output.read_text().splitlines():
+                key, _, value = line.partition("=")
+                values[f"steps.{step.get('id')}.outputs.{key}"] = value
+        if result.returncode and failed is None:
+            failed = result
+    outputs = {k: substitute(str(v), values) for k, v in (job.get("outputs") or {}).items()}
+    return ran, failed, outputs
+
+
+class WatchWorkflowTest(unittest.TestCase):
+    """watch.yml: hourly, its four jobs, and the promote job's key and steps (A5)."""
+
+    def setUp(self):
+        found = [wf for wf in load_workflows() if wf.name == WATCH_WORKFLOW]
+        self.assertEqual(len(found), 1, f"{WATCH_WORKFLOW} is missing")
+        self.doc = found[0].doc
+        self.jobs = self.doc["jobs"]
+
+    def step(self, job: str, step_id: str) -> dict:
+        matches = [s for s in self.jobs[job]["steps"] if s.get("id") == step_id]
+        self.assertEqual(len(matches), 1, f"{job}: {step_id}")
+        return matches[0]
+
+    def test_watch_runs_hourly_and_on_the_owners_dispatch(self):
+        on = self.doc.get("on", self.doc.get(True))
+        self.assertEqual(set(on), {"schedule", "workflow_dispatch"})
+        self.assertEqual(on["schedule"], [{"cron": "17 * * * *"}])
+        inputs = on["workflow_dispatch"]["inputs"]
+        self.assertEqual(list(inputs), ["promote_set"])
+        self.assertEqual({k: v for k, v in inputs["promote_set"].items() if k != "description"},
+                         {"type": "string", "default": ""})
+        self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        # One watch at a time: two would dispatch the same build or open the same issue twice.
+        self.assertEqual(self.doc["concurrency"],
+                         {"group": "arch-repo-watch", "cancel-in-progress": False})
+
+    def test_watch_jobs_have_their_permissions_environments_and_runners(self):
+        image = (ROOT / "image.ref").read_text().strip()
+        self.assertEqual(list(self.jobs), list(WATCH_JOBS))
+        for name, (need, permissions, environment, container) in WATCH_JOBS.items():
+            with self.subTest(job=name):
+                job = self.jobs[name]
+                self.assertEqual(needs(job), need)
+                self.assertEqual(job["permissions"], permissions)
+                self.assertEqual(environment_name(job), environment)
+                self.assertEqual(normalised(str(job.get("if", ""))), WATCH_CONDITIONS[name])
+                self.assertEqual(job["runs-on"], "ubuntu-24.04")
+                self.assertEqual(job.get("container"), image if container else None)
+                if container:
+                    self.assertEqual(job["defaults"]["run"]["shell"], "bash")
+                self.assertFalse(continues_on_error(job))
+                if name != "promote":
+                    self.assertEqual(secret_names(job), set())
+                    self.assertNotIn("concurrency", job)
+        self.assertEqual(self.jobs["promote"]["concurrency"], PUBLISH_CONCURRENCY)
+
+    def test_watch_scripts_take_values_only_through_env(self):
+        for name, job in self.jobs.items():
+            for step in job["steps"]:
+                with self.subTest(job=name, step=step.get("id") or step.get("name")):
+                    self.assertNotIn("${{", str(step.get("run", "")))
+                    self.assertFalse(continues_on_error(step))
+
+    def test_watch_checks_out_this_commit_without_credentials(self):
+        for name, job in self.jobs.items():
+            with self.subTest(job=name):
+                checkouts = [s for s in job["steps"] if uses(s, "actions/checkout@")]
+                self.assertEqual(len(checkouts), 1)
+                self.assertEqual(checkouts[0]["uses"], CHECKOUT_PIN)
+                self.assertEqual(checkouts[0].get("with"),
+                                 {"ref": "${{ github.sha }}", "persist-credentials": False})
+                self.assertNotIn("if", checkouts[0])
+
+    def test_jobs_pass_the_decision_on(self):
+        check = self.jobs["check"]
+        self.assertEqual(check["outputs"],
+                         {n: "${{ steps.decide.outputs." + n + " }}" for n in CHECK_OUTPUTS})
+        decide = self.step("check", "decide")
+        self.assertEqual(decide["env"], {"FIRST_PROMOTE": "${{ inputs.promote_set }}",
+                                         "GH_TOKEN": JOB_TOKEN})
+        self.assertEqual(normalised(decide["run"]), "python -P bin/watch.py check")
+        decision = "${{ needs.check.outputs.decision }}"
+        dispatch = self.step("dispatch", "dispatch")
+        self.assertEqual(dispatch["env"], {"GH_TOKEN": JOB_TOKEN, "DECISION": decision})
+        self.assertEqual(normalised(dispatch["run"]), "python3 -P bin/watch.py dispatch")
+        report = self.step("report", "report")
+        self.assertEqual(report["env"], {
+            "GH_TOKEN": JOB_TOKEN, "DECISION": decision,
+            "SET": "${{ needs.check.outputs.promote }}",
+            "PROMOTE_STATUS": "${{ needs.promote.outputs.promote-status }}",
+            "LIVE_STATUS": "${{ needs.promote.outputs.live-status }}",
+            "PREVIOUS": "${{ needs.promote.outputs.previous }}"})
+        self.assertEqual(normalised(report["run"]), "python3 -P bin/watch.py report")
+        promote = self.jobs["promote"]
+        self.assertEqual(promote["outputs"], {
+            "promote-status": "${{ steps.promote.outputs.status }}",
+            "live-status": "${{ steps.publish-live.outputs.status }}",
+            "previous": "${{ steps.publish-live.outputs.previous }}"})
+        self.assertEqual({k: promote["env"][k] for k in ("SET", "FIRST_PROMOTE")},
+                         {"SET": "${{ needs.check.outputs.promote }}",
+                          "FIRST_PROMOTE": "${{ needs.check.outputs.first-promote }}"})
+        self.assertEqual(self.step("promote", "approval")["env"],
+                         {"APPROVAL": "${{ needs.check.outputs.approval }}"})
+
+    def test_only_promote_sh_gets_the_key(self):
+        # ARCH_REPO_SIGNING_KEY is in the promote.sh step's environment alone, which runs only
+        # builtins besides promote.sh; promote.sh hands it to sign-set.sh alone (Task 10).
+        promote = self.jobs["promote"]
+        keyed = [s for s in promote["steps"] if secret_names(s)]
+        self.assertEqual([s.get("id") for s in keyed], ["promote"])
+        self.assertEqual(keyed[0]["env"], {
+            "ARCH_REPO_SIGNING_KEY": "${{ secrets.ARCH_REPO_SIGNING_KEY }}",
+            "GH_TOKEN": JOB_TOKEN})
+        self.assertEqual(secret_names({k: v for k, v in promote.items() if k != "steps"}), set())
+        self.assertEqual({s.get("id") for s in promote["steps"] if "github.token" in str(s)},
+                         {"promote", "publish-live"})
+        for name, job in self.jobs.items():
+            if name != "promote":
+                self.assertNotIn("promote.sh", "\n".join(script(s) for s in job["steps"]))
+            self.assertNotIn("github.token", str(job.get("env", {})))
+        steps = [s.get("id") for s in promote["steps"]]
+        self.assertEqual(steps[-3:], ["promote", "publish-live", "summary"])
+        for step_id in ("validate", "approval", "promote", "publish-live"):
+            self.assertNotIn("if", self.step("promote", step_id))
+        self.assertEqual(normalised(self.step("promote", "summary")["if"]),
+                         "${{ !cancelled() }}")
+
+    def run_promote(self, set_number="160", first="", status=0, line="--previous 157",
+                    live=0):
+        job = self.jobs["promote"]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "root/bin").mkdir(parents=True)
+            for name in ("promote.sh", "publish-live.sh"):
+                (tmp / "root/bin" / name).write_text(PROMOTE_STUB)
+                (tmp / "root/bin" / name).chmod(0o755)
+            (tmp / "root/bin/watch.py").symlink_to(ROOT / "bin/watch.py")
+            (tmp / "sentinels").mkdir()
+            for name in SENTINELS:
+                if shutil.which(name):
+                    (tmp / "sentinels" / name).write_text(SENTINEL)
+                    (tmp / "sentinels" / name).chmod(0o755)
+            # The sentinels' control: a program started with the key is recorded.
+            subprocess.run(["cat", "/dev/null"], check=True, env={
+                "PATH": f"{tmp / 'sentinels'}:{os.environ['PATH']}", "LEAKS": str(tmp / "leaks"),
+                "ARCH_REPO_SIGNING_KEY": "not a real key"})
+            self.assertEqual((tmp / "leaks").read_text(), "cat\n")
+            (tmp / "leaks").unlink()
+            values = {"needs.check.outputs.promote": set_number,
+                      "needs.check.outputs.first-promote": first,
+                      "needs.check.outputs.approval": APPROVAL,
+                      "secrets.ARCH_REPO_SIGNING_KEY": "not a real key",
+                      "github.token": "test-token"}
+            paths = {"AFILE": tmp / "approval.json", "PUBLISH_ARGS": tmp / "publish-args",
+                     "SIGNED_DIR": tmp / "signed"}
+            env = {"PATH": f"{tmp / 'sentinels'}:{os.environ['PATH']}", "SCRATCH": str(tmp),
+                   "CALLS": str(tmp / "calls"), "LEAKS": str(tmp / "leaks"),
+                   "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_SERVER_URL": "https://github.com",
+                   "GITHUB_RUN_ID": "20000000070", "GITHUB_RUN_ATTEMPT": "1",
+                   "GITHUB_STEP_SUMMARY": str(tmp / "summary"), "STUB_STATUS": str(status),
+                   "STUB_LINE": line, "LIVE_STUB_STATUS": str(live),
+                   "PYTHONDONTWRITEBYTECODE": "1", **{k: str(v) for k, v in paths.items()}}
+            actions = {"actions/checkout": lambda step: None}
+            ran, failed, outputs = run_steps(job, tmp / "root", values, env, actions)
+            read = {name: (tmp / name).read_text() if (tmp / name).exists() else None
+                    for name in ("calls", "leaks", "summary", "approval.json")}
+            calls = (read["calls"] or "").splitlines()
+            # Paths as the calls name them.
+            calls = [c.replace(str(tmp), "TMP") for c in calls]
+            return ran, failed, outputs, calls, read
+
+    def test_promote_job_promotes_then_publishes_with_promote_shs_arguments(self):
+        ran, failed, outputs, calls, read = self.run_promote()
+        self.assertIsNone(failed, failed and failed.stderr)
+        self.assertEqual(ran[-3:], ["promote", "publish-live", "summary"])
+        self.assertEqual(read["approval.json"], APPROVAL + "\n")
+        self.assertEqual(calls, [
+            f"promote.sh --repo {REPOSITORY} --set 160 --keys-dir keys --approval "
+            "TMP/approval.json --publish-args TMP/publish-args TMP/signed key=yes token=yes",
+            f"publish-live.sh --repo {REPOSITORY} --keys-dir keys --previous 157 TMP/signed "
+            "key= token=yes"])
+        self.assertIsNone(read["leaks"])
+        self.assertEqual(outputs, {"promote-status": "0", "live-status": "0", "previous": "157"})
+        self.assertIn("published as the latest live release", read["summary"])
+
+        # The owner's first selection: --first-promote N to promote.sh, and promote.sh's --first
+        # to publish-live.sh.
+        ran, failed, outputs, calls, read = self.run_promote(first="160", line="--first")
+        self.assertIsNone(failed, failed and failed.stderr)
+        self.assertEqual(calls, [
+            f"promote.sh --repo {REPOSITORY} --set 160 --keys-dir keys --approval "
+            "TMP/approval.json --first-promote 160 --publish-args TMP/publish-args TMP/signed "
+            "key=yes token=yes",
+            f"publish-live.sh --repo {REPOSITORY} --keys-dir keys --first TMP/signed "
+            "key= token=yes"])
+        self.assertIsNone(read["leaks"])
+        self.assertEqual(outputs, {"promote-status": "0", "live-status": "0", "previous": ""})
+
+    def test_promote_job_publishes_nothing_after_a_refusal(self):
+        for status, meaning in ((2, "not eligible"), (7, "binding or provenance"),
+                                (8, "owner tag"), (9, "link gaps"), (10, "rule 7"),
+                                (11, "approval")):
+            with self.subTest(status=status):
+                ran, failed, outputs, calls, read = self.run_promote(status=status)
+                self.assertEqual(failed.returncode, status)
+                self.assertNotIn("publish-live", ran)
+                self.assertEqual(ran[-1], "summary")
+                self.assertEqual([c.split(" ", 1)[0] for c in calls], ["promote.sh"])
+                self.assertEqual(outputs, {"promote-status": str(status), "live-status": "",
+                                           "previous": ""})
+                self.assertIn(meaning, read["summary"])
+
+    def test_promote_job_requires_one_set_and_the_same_selection_throughout(self):
+        for set_number, first in (("", ""), ("x", ""), ("0160", ""), ("160", "161"),
+                                  ("160 ", "")):
+            with self.subTest(set=set_number, first=first):
+                ran, failed, outputs, calls, read = self.run_promote(set_number, first)
+                self.assertIsNotNone(failed)
+                self.assertEqual(ran[0], "validate")
+                self.assertEqual(calls, [])
+                self.assertIsNone(read["approval.json"])
+        # promote.sh's arguments for publish-live.sh must match the owner's selection.
+        for first, line in (("", "--first"), ("160", "--previous 157"), ("", ""),
+                            ("", "--previous 157 --first"), ("", "--previous 0157"),
+                            ("", "--previous x")):
+            with self.subTest(first=first, line=line):
+                ran, failed, outputs, calls, read = self.run_promote(first=first, line=line)
+                self.assertEqual(failed.returncode, 2, failed.stderr)
+                self.assertEqual([c.split(" ", 1)[0] for c in calls], ["promote.sh"])
+                self.assertEqual(outputs["live-status"], "2")
+
+    def test_promote_job_summary_after_publish_live(self):
+        for live, words in ((2, "no published release changed"), (5, "differs"),
+                            (6, "treat it as exit 2"), (13, "published and verified")):
+            with self.subTest(live=live):
+                ran, failed, outputs, calls, read = self.run_promote(live=live)
+                self.assertEqual(failed.returncode, live)
+                self.assertEqual(outputs, {"promote-status": "0", "live-status": str(live),
+                                           "previous": "157"})
+                self.assertIn(words, read["summary"])
+                if live in (6, 13):
+                    # Never called refused; exit 6 only names the issue a later refusal opens.
+                    self.assertNotIn("refused",
+                                     read["summary"].replace("promote-refused-160", ""))
 
 
 class PinTest(unittest.TestCase):
@@ -1838,7 +2335,9 @@ GOOD_BUILD = f"""\
 name: build
 run-name: >-
   ${{{{ inputs.kind }}}} ${{{{ inputs.target }}}} ${{{{ inputs.signing }}}}
-  recipes ${{{{ inputs.recipes_commit || 'default' }}}} expect ${{{{ inputs.expect || '-' }}}}
+  kwin ${{{{ inputs.kwin_tag || '-' }}}} pf ${{{{ inputs.pf_tag || '-' }}}}
+  recipes ${{{{ inputs.recipes_commit || 'default' }}}} live ${{{{ inputs.live_set || '-' }}}}
+  expect ${{{{ inputs.expect || '-' }}}}
 on: workflow_dispatch
 permissions:
   contents: read
@@ -2008,6 +2507,11 @@ BUILD_BREAKS = [
      "inputs.recipes_commit", {"run-name"}),
     ("expect without its default", "inputs.expect || '-'", "inputs.expect", {"run-name"}),
     ("no signing in the run's name", " ${{ inputs.signing }}", "", {"run-name"}),
+    ("kwin_tag without its default", "inputs.kwin_tag || '-'", "inputs.kwin_tag", {"run-name"}),
+    ("pf_tag without its default", "inputs.pf_tag || '-'", "inputs.pf_tag", {"run-name"}),
+    ("no pf_tag in the run's name", " pf ${{ inputs.pf_tag || '-' }}", "", {"run-name"}),
+    ("live_set without its default", "inputs.live_set || '-'", "inputs.live_set",
+     {"run-name"}),
     ("the build job renamed", "  build:\n", "  compile:\n",
      {"image", "env", "mounts", "guard", "attestation", "artifact"}),
     ("the attest job renamed", "  attest:\n", "  verify:\n", {"guard", "attestation"}),

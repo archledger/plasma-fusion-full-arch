@@ -1,0 +1,250 @@
+{
+  "about": [
+    "Live is set 157 (set-157.json, published with its approval) and resolves; no exact record",
+    "is stale in testing or [extra], and [extra] has every held conflict of live at 6.8.4 (A2).",
+    "Candidate 160 has live's three commits and both tags, is current in its database,",
+    "available and resolving. No lane has run on 160."
+  ],
+  "now": "2026-12-13T12:00:00Z",
+  "live": {
+    "from": "set-157.json",
+    "change": {
+      "approval": [
+        {
+          "repo": "archledger/kwin",
+          "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+          "context": "full-profile/arch",
+          "state": "success",
+          "description": "set=157",
+          "target_url": null,
+          "created_at": "2026-12-11T18:00:00Z"
+        },
+        {
+          "repo": "archledger/plasma-fusion",
+          "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+          "context": "full-profile/arch",
+          "state": "success",
+          "description": "set=157",
+          "target_url": null,
+          "created_at": "2026-12-11T18:00:00Z"
+        },
+        {
+          "repo": "archledger/plasma-fusion",
+          "commit": "9ab68237adc08a2e845ab874a3b7aa580deada5c",
+          "context": "full-profile/arch",
+          "state": "success",
+          "description": "set=157",
+          "target_url": null,
+          "created_at": "2026-12-11T18:00:00Z"
+        },
+        {
+          "repo": "archledger/kwin",
+          "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+          "context": "full-profile/fedora",
+          "state": "success",
+          "description": null,
+          "target_url": null,
+          "created_at": "2026-12-11T18:00:00Z"
+        },
+        {
+          "repo": "archledger/plasma-fusion",
+          "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+          "context": "full-profile/fedora",
+          "state": "success",
+          "description": null,
+          "target_url": null,
+          "created_at": "2026-12-11T18:00:00Z"
+        }
+      ]
+    }
+  },
+  "live_previous": null,
+  "candidates": [
+    {
+      "from": "set-157.json",
+      "change": {
+        "set": 160,
+        "run_url": "https://github.com/archledger/plasma-fusion-full-arch/actions/runs/20000000060",
+        "built_at": "2026-12-12T06:00:00Z"
+      }
+    }
+  ],
+  "current": {
+    "plasma-fusion-full-candidates": 160
+  },
+  "binding_errors": {},
+  "acknowledged": [],
+  "artifact_ok": {
+    "160": true
+  },
+  "live_resolution": {
+    "ok": true,
+    "unsatisfied": []
+  },
+  "candidate_resolution": {
+    "160": {
+      "ok": true,
+      "unsatisfied": []
+    }
+  },
+  "first_promote": null,
+  "records_table": {
+    "9ab68237adc08a2e845ab874a3b7aa580deada5c": "records.tsv"
+  },
+  "extra_versions": {
+    "bluedevil": "1:6.8.4",
+    "breeze-cursors": "6.8.4",
+    "breeze-gtk": "6.8.4",
+    "breeze-plymouth": "6.8.4",
+    "discover": "6.8.4",
+    "drkonqi": "6.8.4",
+    "flatpak-kcm": "6.8.4",
+    "gcc-libs": "16.2.1+r23+gd564253eb6c8",
+    "glibc": "2.44+r95+ga19add984c22",
+    "kactivitymanagerd": "6.8.4",
+    "kconfig": "6.32.0",
+    "kcoreaddons": "6.32.0",
+    "kde-cli-tools": "6.8.4",
+    "kde-gtk-config": "6.8.4",
+    "kdecoration": "6.8.4",
+    "kdeplasma-addons": "6.8.4",
+    "ki18n": "6.32.0",
+    "kinfocenter": "6.8.4",
+    "kio": "6.32.0",
+    "kmenuedit": "6.8.4",
+    "kpipewire": "6.8.4",
+    "krdp": "6.8.4",
+    "kscreen": "6.8.4",
+    "ksshaskpass": "6.8.4",
+    "ksystemstats": "6.8.4",
+    "kup": "6.8.4",
+    "kwallet-pam": "6.8.4",
+    "kwrited": "6.8.4",
+    "libdisplay-info": "0.3.0",
+    "libei": "1.6.0",
+    "libepoxy": "1.5.10",
+    "libinput": "1.32.0",
+    "libkscreen": "6.8.4",
+    "libksysguard": "6.8.4",
+    "libplasma": "6.8.4",
+    "libxkbcommon": "1.13.3",
+    "ocean-sound-theme": "6.8.4",
+    "oxygen": "6.8.4",
+    "oxygen-cursors": "6.8.4",
+    "oxygen-sounds": "6.8.4",
+    "plasma-activities": "6.8.4",
+    "plasma-activities-stats": "6.8.4",
+    "plasma-bigscreen": "6.8.4",
+    "plasma-browser-integration": "6.8.4",
+    "plasma-disks": "6.8.4",
+    "plasma-firewall": "6.8.4",
+    "plasma-integration": "6.8.4",
+    "plasma-keyboard": "6.8.4",
+    "plasma-login-manager": "6.8.4",
+    "plasma-nm": "6.8.4",
+    "plasma-pa": "6.8.4",
+    "plasma-sdk": "6.8.4",
+    "plasma-systemmonitor": "6.8.4",
+    "plasma-thunderbolt": "6.8.4",
+    "plasma-vault": "6.8.4",
+    "plasma-welcome": "6.8.4",
+    "plasma-workspace": "6.8.4",
+    "plasma-workspace-wallpapers": "6.8.4",
+    "plymouth-kcm": "6.8.4",
+    "polkit-kde-agent": "6.8.4",
+    "powerdevil": "6.8.4",
+    "print-manager": "1:6.8.4",
+    "qqc2-breeze-style": "6.8.4",
+    "qt6-5compat": "6.12.1",
+    "qt6-base": "6.12.1",
+    "qt6-declarative": "6.12.1",
+    "qt6-multimedia": "6.12.1",
+    "qt6-svg": "6.12.1",
+    "qt6-tools": "6.12.1",
+    "sddm-kcm": "6.8.4",
+    "spectacle": "1:6.8.4",
+    "tesseract": "5.5.5",
+    "union": "6.8.4",
+    "wayland": "1.26.0",
+    "xdg-desktop-portal-kde": "6.8.4"
+  },
+  "testing_versions": {
+    "kconfig": "6.32.0",
+    "kdecoration": "6.8.4",
+    "ki18n": "6.32.0",
+    "kio": "6.32.0"
+  },
+  "statuses": [
+    {
+      "repo": "archledger/kwin",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-11T18:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-11T18:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "9ab68237adc08a2e845ab874a3b7aa580deada5c",
+      "context": "full-profile/arch",
+      "state": "success",
+      "description": "set=157",
+      "target_url": null,
+      "created_at": "2026-12-11T18:00:00Z"
+    },
+    {
+      "repo": "archledger/kwin",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "context": "full-profile/fedora",
+      "state": "success",
+      "description": null,
+      "target_url": null,
+      "created_at": "2026-12-11T18:00:00Z"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "context": "full-profile/fedora",
+      "state": "success",
+      "description": null,
+      "target_url": null,
+      "created_at": "2026-12-11T18:00:00Z"
+    }
+  ],
+  "tags": [
+    {
+      "repo": "archledger/kwin",
+      "tag": "v6.8.4-pf1",
+      "commit": "abee39ca6aa15408b5ba1de1924c5cfd2e457e11",
+      "ok": true,
+      "reason": "tag v6.8.4-pf1 is on the commit and signed by the owner"
+    },
+    {
+      "repo": "archledger/plasma-fusion",
+      "tag": "v0.9.1",
+      "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+      "ok": true,
+      "reason": "tag v0.9.1 is on the commit and signed by the owner"
+    }
+  ],
+  "branches": [],
+  "discovery_floor": "6.8.4.pf1",
+  "pf_release": {
+    "repo": "archledger/plasma-fusion",
+    "commit": "abace0c4493b52a0f9fd4667d9b4058dccc7fe23",
+    "tag": "v0.9.1"
+  },
+  "runs": [],
+  "recipes_ref": "9ab68237adc08a2e845ab874a3b7aa580deada5c",
+  "open_reports": []
+}

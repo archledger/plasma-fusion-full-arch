@@ -136,10 +136,11 @@ def probe(script: str, *argv: str) -> list[str]:
     return result.stdout.decode().splitlines()
 
 
-def extra_versions(names: list[str], server: list[str]) -> dict[str, str | None]:
-    """[extra]'s upstream version of each name, None where an explicit NAME - confirms it
-    absent."""
-    lines = probe("arch-versions.sh", "--target", "extra", "--allow-missing", *server, *names)
+def extra_versions(names: list[str], server: list[str],
+                   target: str = "extra") -> dict[str, str | None]:
+    """[extra]'s upstream version of each name, or TARGET's (testing for the watch's record
+    moves), None where an explicit NAME - confirms it absent."""
+    lines = probe("arch-versions.sh", "--target", target, "--allow-missing", *server, *names)
     if len(lines) != len(names):
         raise ValueError("arch-versions.sh did not answer once for each name")
     found = {}
@@ -152,10 +153,10 @@ def extra_versions(names: list[str], server: list[str]) -> dict[str, str | None]
     return found
 
 
-def resolve(repo: Path, server: list[str]) -> list[str]:
-    """resolve.sh's answer for plasma-fusion-full from the database in REPO, named as users name
-    it, and [extra]."""
-    return probe("resolve.sh", "--target", "extra", "--repo", f"{DB_LIVE}=file://{repo}",
+def resolve(repo: Path, server: list[str], name: str = DB_LIVE) -> list[str]:
+    """resolve.sh's answer for plasma-fusion-full from the database NAME.db in REPO, by default
+    named as users name it, and [extra]."""
+    return probe("resolve.sh", "--target", "extra", "--repo", f"{name}=file://{repo}",
                  *server, DB_LIVE)
 
 

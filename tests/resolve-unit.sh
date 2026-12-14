@@ -37,7 +37,17 @@ fixture_pkg "$E" bar 2-1 provides=libbar.so=2-64 depend=libgone.so=1-64
 fixture_pkg "$E" twin 1-1 depend=arch-only-missing
 fixture_pkg "$E" twin2 2-1 depend=glibc
 fixture_pkg "$(fixture_dir "$A" extra-testing)" qt6-base 6.12.2-1 depend=glibc
+fixture_pkg "$(fixture_dir "$A" extra-testing)" qt6-declarative 6.12.2-1 depend=qt6-base
 fixture_mirror "$A"
+# A third mirror (file://$W/arch612) whose extra has moved to Qt 6.12.2.
+A612=$W/arch612
+fixture_pkg "$(fixture_dir "$A612" core)" glibc 2.42-1
+E612=$(fixture_dir "$A612" extra)
+fixture_pkg "$E612" qt6-base 6.12.2-1 depend=glibc
+fixture_pkg "$E612" qt6-declarative 6.12.2-1 depend=qt6-base
+fixture_pkg "$E612" kwin 6.8.4-1 depend=qt6-base group=plasma
+fixture_pkg "$E612" plasma-workspace 1:6.8.4-1 depend=kwin depend=qt6-declarative group=plasma
+fixture_mirror "$A612"
 A69=$W/arch69
 fixture_pkg "$(fixture_dir "$A69" core)" glibc 2.42-1
 fixture_pkg "$(fixture_dir "$A69" extra)" qt6-base 6.12.1-1 depend=glibc
@@ -71,6 +81,14 @@ fixture_pkg "$W/fresh" ahead 1-1 depend=qt6-base=6.12.2
 fixture_pkg "$W/fresh" held 1-1 'depend=plasma-workspace>=1:6.8.0' \
   'depend=plasma-workspace<1:6.8.80'
 fixture_db "$W/fresh" c160
+# ahead: a set built against testing's Qt 6.12.2.
+set_repo "$W/ahead" 6.12.2
+fixture_db "$W/ahead" c161
+# The watch resolves a candidate set from its own set-<R>.db, saved as c<R>.db alone in a new
+# directory (arch_repo/gather.py): here sets 160 and 161 as the candidates release holds them.
+mkdir "$W/watch160" "$W/watch161"
+cp "$W/fresh/c160.db.tar.gz" "$W/watch160/c160.db"
+cp "$W/ahead/c161.db.tar.gz" "$W/watch161/c161.db"
 # broken: live without plasma-fusion-style; pinned: live's kwin-fusion at another pkgrel.
 set_repo "$W/broken" 6.12.0 plasma-fusion-style
 fixture_db "$W/broken" broken
@@ -182,6 +200,33 @@ check_uses_the_targets_repositories() {
   expect ahead-extra 0 'unsatisfied qt6-base=6.12.2' || return 0
   run ahead-testing --target testing "${FRESH[@]}" ahead
   expect ahead-testing 0 ok
+}
+
+# The watch's candidate input: set-<R>.db as c<R>.db in a file:// directory. A set pinned to Qt
+# 6.12.1 resolves against an [extra] at 6.12.1, and is unsatisfied on its pins against an [extra]
+# that has moved to 6.12.2.
+check_resolves_a_candidate_from_its_set_db() {
+  local repo=(--repo "c160=file://$W/watch160")
+  [ -f "$W/watch160/c160.db" ] && [ ! -L "$W/watch160/c160.db" ] ||
+    { fail "c160.db is not a regular file"; return 0; }
+  run set-db --target extra "${repo[@]}" --server-root "file://$A" plasma-fusion-full
+  expect set-db 0 ok || return 0
+  run set-db-moved --target extra "${repo[@]}" --server-root "file://$A612" plasma-fusion-full
+  expect set-db-moved 0 'unsatisfied qt6-base=6.12.1' 'unsatisfied qt6-declarative=6.12.1'
+}
+
+# The watch's testing input: a set built against testing's Qt is unsatisfied in [extra] until
+# [extra] has that Qt, and resolves against testing meanwhile.
+check_resolves_a_testing_built_candidate() {
+  local repo=(--repo "c161=file://$W/watch161")
+  run ahead-set-extra --target extra "${repo[@]}" --server-root "file://$A" plasma-fusion-full
+  expect ahead-set-extra 0 'unsatisfied qt6-base=6.12.2' 'unsatisfied qt6-declarative=6.12.2' ||
+    return 0
+  run ahead-set-testing --target testing "${repo[@]}" --server-root "file://$A" \
+    plasma-fusion-full
+  expect ahead-set-testing 0 ok || return 0
+  run ahead-set-moved --target extra "${repo[@]}" --server-root "file://$A612" plasma-fusion-full
+  expect ahead-set-moved 0 ok
 }
 
 # pacman 7.1's print mode skips its conflict checks (pacman.c sets ALPM_TRANS_FLAG_NOCONFLICTS
@@ -473,6 +518,7 @@ check_leaves_the_system_pacman_alone() {
 CHECKS=(check_resolves_ok check_qt_move_reports_only_the_qt_pins
   check_keeps_a_dependency_nothing_satisfies check_drops_a_failed_provider
   check_reports_a_series_move check_uses_the_targets_repositories
+  check_resolves_a_candidate_from_its_set_db check_resolves_a_testing_built_candidate
   check_print_mode_skips_conflicts check_missing_package_exits_3
   check_unreachable_server_exits_3 check_bad_arguments_exit_3 check_needs_root
   check_leaves_no_files check_refuses_unexpected_output check_puts_the_extra_repository_first

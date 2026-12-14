@@ -33,6 +33,8 @@ fixture_pkg "$E" kdecoration 6.8.4-1.1 group=plasma
 fixture_pkg "$E" plasma-workspace 1:6.8.4-2 group=plasma
 fixture_pkg "$E" bash 5.3.20-1 provides=sh
 fixture_pkg "$(fixture_dir "$A" extra-testing)" qt6-base 6.12.2-1
+# Only in testing, as Frameworks are before they reach [extra].
+fixture_pkg "$(fixture_dir "$A" extra-testing)" kconfig 6.33.0-1
 fixture_pkg "$(fixture_dir "$A" kde-unstable)" plasma-workspace 1:6.8.90-1 group=plasma
 fixture_mirror "$A"
 ROOT=(--server-root "file://$A")
@@ -98,6 +100,25 @@ check_allow_missing_prints_a_dash() {
   expect allow 0 'qt6-base 6.12.1' 'nosuch -' 'sh -' 'plasma -' 'bluedevil 1:6.8.4' || return 0
   run allow-none --allow-missing --target extra "${ROOT[@]}" nosuch
   expect allow-none 0 'nosuch -'
+}
+
+# The watch's testing probe (arch_repo/gather.py, testing_versions): a name only in [extra] is
+# answered from [extra] with --target testing, since testing falls through to the stable
+# repository as pacman does.
+check_testing_falls_through_to_extra() {
+  run fallthrough --target testing --allow-missing "${ROOT[@]}" kdecoration qt6-base
+  expect fallthrough 0 'kdecoration 6.8.4' 'qt6-base 6.12.2'
+}
+
+# The watch's [extra] probe: a package a testing-built candidate links that is only in testing
+# is "NAME -" with --target extra and --allow-missing, exit 0, and testing has it.
+check_allow_missing_names_a_testing_only_package() {
+  run testing-only --target extra --allow-missing "${ROOT[@]}" kconfig qt6-base
+  expect testing-only 0 'kconfig -' 'qt6-base 6.12.1' || return 0
+  run testing-only-testing --target testing --allow-missing "${ROOT[@]}" kconfig
+  expect testing-only-testing 0 'kconfig 6.33.0' || return 0
+  run testing-only-strict --target extra "${ROOT[@]}" kconfig
+  expect testing-only-strict 3
 }
 
 check_refuses_a_name_asked_twice() {
@@ -263,7 +284,9 @@ check_leaves_the_system_pacman_alone() {
 }
 
 CHECKS=(check_prints_upstream_versions check_takes_the_targets_first_repository
-  check_missing_name_exits_3 check_allow_missing_prints_a_dash check_refuses_a_name_asked_twice
+  check_missing_name_exits_3 check_allow_missing_prints_a_dash
+  check_testing_falls_through_to_extra check_allow_missing_names_a_testing_only_package
+  check_refuses_a_name_asked_twice
   check_bad_arguments_exit_3 check_unreachable_server_exits_3 check_needs_root
   check_leaves_no_files check_refuses_malformed_or_duplicate_output
   check_leaves_the_system_pacman_alone)

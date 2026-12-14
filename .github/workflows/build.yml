@@ -27,8 +27,10 @@
 #   and publishes the latest live release. Neither the dispatch nor verify-set decides it.
 #
 # R, the set number and every package's pkgrel, is the run number + 100 (PKGREL_BASE). The run's
-# name carries the request, which the watch reads to find a build already asked for:
-#   <kind> <target> <signing> kwin <commit> pf <commit> recipes <commit|default> expect <text|->
+# name carries the whole request, which the watch reads to find a build already asked for
+# (arch_repo/decide.py: BuildRequest.title, parse_title):
+#   <kind> <target> <signing> kwin <kwin_tag|-> <commit> pf <pf_tag|-> <commit>
+#   recipes <commit|default> live <live_set|-> expect <text|->
 #
 #   gh workflow run build.yml -R archledger/plasma-fusion-full-arch -f kind=candidate \
 #     -f target=testing -f signing=repo -f kwin_tag=v6.8.5-pf1 -f kwin_commit=<40 hex> \
@@ -46,8 +48,10 @@
 name: build
 run-name: >-
   ${{ inputs.kind }} ${{ inputs.target }} ${{ inputs.signing }}
-  kwin ${{ inputs.kwin_commit }} pf ${{ inputs.pf_commit }}
-  recipes ${{ inputs.recipes_commit || 'default' }} expect ${{ inputs.expect || '-' }}
+  kwin ${{ inputs.kwin_tag || '-' }} ${{ inputs.kwin_commit }}
+  pf ${{ inputs.pf_tag || '-' }} ${{ inputs.pf_commit }}
+  recipes ${{ inputs.recipes_commit || 'default' }} live ${{ inputs.live_set || '-' }}
+  expect ${{ inputs.expect || '-' }}
 
 on:
   workflow_dispatch:

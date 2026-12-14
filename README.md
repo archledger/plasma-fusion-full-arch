@@ -241,6 +241,30 @@ gh workflow run build.yml -R archledger/plasma-fusion-full-arch \
   -f recipes_commit=<live's> -f expect='<each live Qt module>=<its [extra] version>'
 ```
 
+The run's name is the whole request, one line (wrapped here), and the watch reads it back to find
+a build already asked for (`arch_repo/decide.py`):
+
+```text
+<kind> <target> <signing> kwin <kwin_tag> <kwin_commit> pf <pf_tag> <pf_commit>
+recipes <recipes_commit> live <live_set> expect <expect>
+```
+
+An empty tag, `live_set` or `expect` is written `-`, and an empty `recipes_commit` is written
+`default`, which the watch reads as `recipes.ref`. A run matches a request only when every input
+does. Other tags at the same commits, a blank `pf_tag` or a rebuild of another live set make
+another request. So leave an input out rather than type its placeholder: a hand dispatch with
+`recipes_commit=default`, `expect=-` or, on a candidate, `live_set=-` gets the blank request's
+name, and the watch reads it as that request until `build.yml` refuses it.
+
+The watch does not request a build while a matching run is queued or running. When the newest
+attempt of a matching run ended in anything but success, it waits 6 hours from that end and
+reports the failure (`build-failed-<hash>`). A candidates database holds one set at a time, so a
+candidate run in flight that names both tags holds its database (`[extra]` and testing share
+one): the watch requests nothing else there until it ends, and lists what waits in
+`deferred-<database>`. A run whose name does not parse, such as one from before these names,
+never matches a request, but while in flight it holds the database of the target its second word
+names and stops new builds of its kind and target.
+
 ## Building a set
 
 `build.yml`'s `build` job builds fork CI's Arch image, archledger/kwin's
@@ -484,7 +508,8 @@ decision authorizes nothing: everything is read again (`arch_repo/promote.py`).
 
    Each `(repo, commit, context)` counts once. The newest status of each must be `success`, less
    than 90 days old and not in the future, its age taken right before the statuses are read.
-   Task 11 rule 1 must derive the same list, the fork commit's Arch status included.
+   The watch's rule 1 (`arch_repo/decide.py`) derives and checks the same list with the same
+   functions, `promote.required` and `promote.verified`, the fork commit's Arch status included.
 
    AFILE, the watch's proposal, is a JSON list of `set.json` approval entries (`repo`, `commit`,
    `context`, `state`, `description`, `target_url`, `created_at`). It must hold exactly those
@@ -541,10 +566,15 @@ signatures.
 - Exit 6: `live-<N>` may be published, but GitHub's latest release or its download was not
   confirmed. Check `gh api repos/OWNER/NAME/releases/latest` and
   `releases/latest/download/set.json`. If `live-<N>` is published, latest and serves its own
-  `set.json`, live is fine as it is. If it is wrong, the owner decides on a rollback, for
-  example `gh release edit live-<P> --latest` (after the first promotion there is no earlier
-  live set). Do not promote N again: it signs again, and `publish-live.sh` stops at a published
-  `live-<N>` whose signatures differ.
+  `set.json`, live is fine as it is. If `live-<N>` is still a draft and `live-<P>` is still
+  latest (for the first promotion: no release is latest), treat it as exit 2. If it is wrong,
+  the owner decides on a rollback, for example `gh release edit live-<P> --latest` (after the
+  first promotion there is no earlier live set). Do not promote N again: it signs again, and
+  `publish-live.sh` stops at a published `live-<N>` whose signatures differ.
+
+In the watch's promote job, publish-live.sh's exit 2 or 5 opens `promote-refused-<N>`, and the
+watch skips N while that is open: delete the draft first, then close the issue, and the watch
+promotes N afresh. Exit 6 and 13 open `publish-live-<N>` instead ("The watch").
 - Exit 13: `live-<N>` is published and verified, and only pruning failed. Nothing needs undoing;
   the next live publication prunes again, or a maintainer deletes the old releases by hand.
 
@@ -583,6 +613,74 @@ the probes run as root in a container. Any failure exits 3 and prints nothing on
   - A missing name exits 3. With `--allow-missing` it prints `NAME -` instead.
   - It refuses a name asked for twice and a malformed or duplicate listing.
 
+## The watch
+
+`watch.yml` runs on `main` at minute 17 of every hour. Its `check` job reads Arch, GitHub and the
+candidate sets (`arch_repo/gather.py`) and decides what to do (`arch_repo/decide.py`), with no
+environment and no key. The job summary shows the decision as JSON, `[]` when there is nothing to
+do. It also lists each set that waits for `[extra]` to have what it links, with the package and
+both versions. Then:
+
+- `dispatch` requests each build the decision names, with `gh workflow run build.yml` on `main`.
+- `promote` promotes the one approved set the decision names, in `repo-signing` under
+  `arch-repo-publish`. `bin/promote.sh` checks everything again and signs ("Promoting a
+  candidate"). Only after it exits 0 does `bin/publish-live.sh` publish, with the `--first` or
+  `--previous P` that promote.sh wrote. Only the promote.sh step gets `ARCH_REPO_SIGNING_KEY`,
+  and promote.sh hands it to `sign-set.sh` alone; `publish-live.sh` gets the token and no key.
+  The job summary says what each exit status means.
+- `report` opens, updates and closes the watch's issues (`bin/report.sh`).
+
+Once live exists, the watch promotes an approved, eligible set on its own. It never makes the
+first live publication on its own: without a live set it promotes nothing until the owner names
+the set.
+
+```sh
+gh workflow run watch.yml -R archledger/plasma-fusion-full-arch -f promote_set=<N>
+```
+
+Its issues, by key (see "When something fails"):
+
+- `approval-expired-<set>`: a status the set's promotion needs is 90 days old; rerun that lane.
+- `relink-<set>`: `[extra]` moved past what the set links, so a candidate of its sources is built
+  against `[extra]`.
+- `relane-<set>`: a fresh candidate of the set's sources is built: its artifact is gone, it is
+  approved but fails to resolve or is not above live, or it is a strictly newer fork at live's
+  three commits that is no longer approved.
+- `binding-<R>`: set R has no valid signed binding, with how to request a still-needed build by
+  hand. A set caught while its upload is still under way has none yet: the watch closes the issue
+  by itself once R's binding verifies. Record an acknowledgement in `abandoned-sets.json`, which
+  also closes it, only for a set whose upload has stopped for good.
+- `promote-refused-<set>`: promote.sh refused the set (exit 2, 7, 8, 9, 11 or a status it does not
+  document), or publish-live.sh did (2 or 5). The watch skips the set while the issue is open.
+  Closing it retries a refusal that may have been transient. The watch closes it once the set can
+  no longer be promoted. After promote.sh's exit 10, `relane-<set>` follows instead.
+- `publish-live-<set>`: publish-live.sh exited 6 (maybe published, not verified), 13 (published,
+  pruning incomplete) or another status. A maintainer closes it.
+- `held-series-<a.b>`: live is held at its Plasma series until a release of the next passes the
+  lanes.
+- `other-move`, `rebuild-tag`, `record-refreshed-by-qt-rebuild` and `record-move-<part>`: live
+  needs a rebuild through the lane, its Qt rebuild waits for live's tags, a Qt rebuild refreshed
+  records without their lane, or a part's built-against record is stale.
+- `deferred-<database>`: requests that wait for one candidates database.
+- `build-failed-<hash>`: a build the watch needs failed less than 6 hours ago.
+- `build-<kind>-<target>`: `build.yml`'s own failure issue, which the watch closes after a newer
+  success of that kind and target.
+
+`abandoned-sets.json`, on `main` and changed only by review, acknowledges a set whose binding will
+never be valid. It is a JSON list of
+
+```json
+{"repository": "OWNER/NAME", "set": 158, "reason": "...",
+ "assets": {"set-158.json": ASSET, "set-158.db": ASSET, "artifact-158.json": ASSET,
+            "artifact-158.json.sig": ASSET},
+ "replacement": {"set": 160, "binding_sha256": "<64 hex>", "evidence": "..."}}
+```
+
+where ASSET is `{"id": ID, "sha256": "<64 hex>"}`, or `null` for an asset confirmed absent. The
+replacement is a higher set, and `binding_sha256` is the SHA-256 of its `artifact-<N>.json`, both
+verified at review. The watch compares only the four assets with the candidates release. The set
+stays excluded either way, and `binding-<R>` is closed only while all four match.
+
 ## When something fails
 
 Failures become issues in this repository, labelled `arch-repo`, one per condition: a build that
@@ -594,7 +692,9 @@ watcher reports when the watch itself stops running.
 
 When a rebuild's `publish-live` step fails, the build itself passed, and its issue says how far
 live publication got instead: refused (exit 2 or 5), possibly published but not verified (6), or
-published and verified with pruning incomplete (13).
+published and verified with pruning incomplete (13). The watch's promote job reports a
+promotion's outcome the same way, under `promote-refused-<set>` or `publish-live-<set>` ("The
+watch").
 
 ## The repository key
 
@@ -643,8 +743,9 @@ and rebuild affected sets from verified sources. Do not reuse a suspect set or i
 - `image.ref`: the Arch container image builds start from, by digest. To move it, pull
   `docker.io/library/archlinux:latest`, write `docker.io/library/archlinux@` followed by
   `podman image inspect --format '{{.Digest}}' docker.io/library/archlinux:latest` into it, and
-  update the matching verification and publisher container pins in `build.yml`, and open a
-  pull request. An image too old for Arch's current keyring fails the build; this bump is the fix.
+  update the matching verification and publisher container pins in `build.yml` and the `check`
+  and `promote` container pins in `watch.yml`, and open a pull request. An image too old for
+  Arch's current keyring fails the build; this bump is the fix.
 - `keys/never-sign.fpr`: fingerprints that must never sign here, the owner's release key first.
 - `keys/release-signing-key.asc`: the public half of the owner's release key, a copy of
   archledger/plasma-fusion's `.github/release-signing-key.asc`. It never signs here: it only

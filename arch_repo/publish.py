@@ -29,6 +29,8 @@ from .manifest import (
 from .pkgbuild import static_names_and_version
 
 ROOT = Path(__file__).resolve().parents[1]
+# The repositories build.yml builds a set from: the fork, and Plasma Fusion with the recipes.
+KWIN_REPO, PF_REPO = "archledger/kwin", "archledger/plasma-fusion"
 SHA = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 DECIMAL = re.compile(r"[1-9][0-9]*")
@@ -204,11 +206,10 @@ def rule(function: str, *args: str) -> str:
 
 
 def request_sources(inputs: dict) -> Sources:
-    kwin, pf = "archledger/kwin", "archledger/plasma-fusion"
     recipes = inputs.get("recipes_commit") or text(ROOT / "recipes.ref").strip()
-    src = Sources(Source(kwin, inputs["kwin_commit"], inputs["kwin_tag"]),
-                  Source(pf, inputs["pf_commit"], inputs.get("pf_tag") or None),
-                  Source(pf, recipes, None))
+    src = Sources(Source(KWIN_REPO, inputs["kwin_commit"], inputs["kwin_tag"]),
+                  Source(PF_REPO, inputs["pf_commit"], inputs.get("pf_tag") or None),
+                  Source(PF_REPO, recipes, None))
     for source in (src.kwin, src.plasma_fusion, src.recipes):
         if not SHA.fullmatch(source.commit):
             raise ValueError("source commits must be full lowercase SHA-1s")
