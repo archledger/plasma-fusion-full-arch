@@ -643,10 +643,13 @@ Its issues, by key (see "When something fails"):
 - `approval-expired-<set>`: a status the set's promotion needs is 90 days old; rerun that lane.
 - `relink-<set>`: `[extra]` moved past what the set links, so a candidate of its sources is built
   against `[extra]`.
-- `relane-<set>`: a fresh candidate of the set's sources is built: its artifact is gone, or it is
-  approved but fails to resolve or is not above live.
+- `relane-<set>`: a fresh candidate of the set's sources is built: its artifact is gone, it is
+  approved but fails to resolve or is not above live, or it is a strictly newer fork at live's
+  three commits that is no longer approved.
 - `binding-<R>`: set R has no valid signed binding, with how to request a still-needed build by
-  hand. Only an acknowledgement in `abandoned-sets.json` closes it.
+  hand. A set caught while its upload is still under way has none yet: the watch closes the issue
+  by itself once R's binding verifies. Record an acknowledgement in `abandoned-sets.json`, which
+  also closes it, only for a set whose upload has stopped for good.
 - `promote-refused-<set>`: promote.sh refused the set (exit 2, 7, 8, 9, 11 or a status it does not
   document), or publish-live.sh did (2 or 5). The watch skips the set while the issue is open.
   Closing it retries a refusal that may have been transient. The watch closes it once the set can
@@ -741,7 +744,8 @@ and rebuild affected sets from verified sources. Do not reuse a suspect set or i
   `docker.io/library/archlinux:latest`, write `docker.io/library/archlinux@` followed by
   `podman image inspect --format '{{.Digest}}' docker.io/library/archlinux:latest` into it, and
   update the matching verification and publisher container pins in `build.yml` and the `check`
-  and `promote` container pins in `watch.yml`, and open a pull request. An image too old for Arch's current keyring fails the build; this bump is the fix.
+  and `promote` container pins in `watch.yml`, and open a pull request. An image too old for
+  Arch's current keyring fails the build; this bump is the fix.
 - `keys/never-sign.fpr`: fingerprints that must never sign here, the owner's release key first.
 - `keys/release-signing-key.asc`: the public half of the owner's release key, a copy of
   archledger/plasma-fusion's `.github/release-signing-key.asc`. It never signs here: it only

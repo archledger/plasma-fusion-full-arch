@@ -292,10 +292,15 @@ class ReportTest(unittest.TestCase):
                                           "skips set 160 while this issue is open"]),
             "5": ("promote-refused-160", ["publish-live.sh exit 5", "differs",
                                           "draft live-160", recover]),
+            # While the draft stays, the next watch proposes 160 again and publish-live.sh stops
+            # at the draft, which opens promote-refused-160: the maintainer deletes the draft.
             "6": ("publish-live-160", ["publish-live.sh exit 6", "may be published",
                                        "not verified", "releases/latest",
                                        "If live-160 is still a draft and live-157 is still "
-                                       "latest, treat it as exit 2", recover,
+                                       "latest, treat it as exit 2", "delete the draft live-160",
+                                       "the next watch proposes set 160 again",
+                                       "stops at the draft (exit 5 or 2)",
+                                       "which opens promote-refused-160", recover,
                                        "gh release edit live-157 --latest"]),
             "13": ("publish-live-160", ["publish-live.sh exit 13", "published and verified",
                                         "pruning", "Nothing needs undoing"]),
@@ -309,7 +314,10 @@ class ReportTest(unittest.TestCase):
                 for word in words:
                     self.assertIn(word, title + "\n" + body)
                 if status not in ("2", "5"):
-                    self.assertNotIn("refused", title + body)
+                    # Exit 6 and 13 are never called refused; exit 6 only names the issue a
+                    # later refusal opens.
+                    self.assertNotIn("refused", (title + body).replace("promote-refused-160", ""))
+                self.assertNotIn("promotes set 160 afresh", body)
         # The first promotion replaces no live set.
         [(_, _, _, body)] = self.report(SET="157", PROMOTE_STATUS="0", LIVE_STATUS="6",
                                         PREVIOUS="")
@@ -341,7 +349,7 @@ class OutcomeTest(unittest.TestCase):
                                                  "LIVE_STATUS": live, "PREVIOUS": "157", **RUN})
                 self.assertIn(words, text)
                 if live in ("6", "13"):
-                    self.assertNotIn("refused", text)
+                    self.assertNotIn("refused", text.replace("promote-refused-160", ""))
         self.assertEqual(watch.summary_of_outcome({"SET": "160", "PROMOTE_STATUS": "",
                                                    "LIVE_STATUS": "", "PREVIOUS": "", **RUN}),
                          "")

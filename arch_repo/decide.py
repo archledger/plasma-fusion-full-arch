@@ -613,9 +613,10 @@ def _relinks(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdi
     tags against [extra], and its report. Only a set S of the same request suppresses both: S
     current or approved, and passing rule 2's checks (not first selection) with no link gap, but
     needing no reason to promote (R64): a relink of live's own sources has none, and must still
-    cover its request. A suppressed relink stays a proposal, covered, for rule 8a. A set only
-    behind [extra] waits, and so does one whose fork is of another series than [extra]'s Plasma
-    (R62) or older than a fork promoted in the same decision (rule 8a)."""
+    cover its request; and without an open promote-refused-<S> report (R76, as R67). A
+    suppressed relink stays a proposal, covered, for rule 8a. A set only behind [extra] waits,
+    and so does one whose fork is of another series than [extra]'s Plasma (R62) or older than a
+    fork promoted in the same decision (rule 8a)."""
     out: list = []
     for c in sets:
         if not (_promotable(state, c)
@@ -629,6 +630,7 @@ def _relinks(state: WatchState, sets: list[Manifest], verdicts: dict[int, _Verdi
         request = _candidate_request(c.sources)
         cover = [s for s in sets if s.sources == c.sources
                  and (_current(state, s) or verdicts[s.set].approval is not None)
+                 and promote_refused(s.set) not in state.open_reports
                  and _eligible(state, s, reason=False)]
         if cover:
             out.append(_Proposal("2a", request, fork, f"set {cover[0].set} is that relink",
@@ -939,8 +941,6 @@ _RECORD_MOVE = "record-move"
 _MEANWHILE = {
     "decoration": "the login check keeps the decoration off only while the new versions are "
                   "not yet recorded as tested, because it does not read this record (#305)",
-    "style": "the login check keeps the style on for the same or newer KDE Frameworks than it "
-             "records, and off for older ones or another Qt (#301)",
 }
 
 
@@ -960,10 +960,11 @@ def _record_moves(state: WatchState, sets: list[Manifest], verdicts: dict, rebui
     commits and both tags against [extra]; else one stale only against testing proposes them
     against testing (built ahead). A holder covers the proposal: a verified set of live's sources
     and tags, its artifact there, above live, current or approved, without an open
-    promote-refused report (it could not reach live), recording what that repository has, and in
-    [extra] with no link gap. Report(record-move-<part>) while a Build is proposed or a holder
-    waits for its lane. Nothing when rule 4's rebuild refreshes the [extra] move (R15), across a
-    Plasma series (R62), or when a newer fork is promoted (rule 8a)."""
+    promote-refused report (it could not reach live), recording what that repository has, and
+    with no link gap in [extra]; in testing it may be behind [extra], never past it (R75).
+    Report(record-move-<part>) while a Build is proposed or a holder waits for its lane. Nothing
+    when rule 4's rebuild refreshes the [extra] move (R15), across a Plasma series (R62), or when
+    a newer fork is promoted (rule 8a)."""
     live = state.live
     if live is None:
         return _Record([], False, frozenset())
@@ -992,7 +993,8 @@ def _record_moves(state: WatchState, sets: list[Manifest], verdicts: dict, rebui
                and promote_refused(h.set) not in state.open_reports
                and (_current(state, h) or _approved(verdicts, h))
                and not stale_records(h, rows, versions)
-               and (target == "testing" or not _gapped(h, state.extra_versions))]
+               and not (_gapped(h, state.extra_versions) if target == "extra"
+                        else link_gaps(h, state.extra_versions).past)]
     request = _candidate_request(live.sources, target)
     holder = max(holders, key=lambda h: h.set) if holders else None
     waiting = [h for h in holders if not _approved(verdicts, h)]
@@ -1277,10 +1279,10 @@ def _cleared(state: WatchState, key: str, usable: set[int], unknown: frozenset[s
     """Whether the owned report KEY's condition has cleared. Task 7's build-<kind>-<target>: the
     newest completed run and attempt of that kind and target (every title has them first)
     succeeded; a late success of an older run does not count. build-failed-<hash>: the newest
-    completed attempt of that request succeeded. binding-<R>: R's abandonment is acknowledged.
-    promote-refused-<set>: the set can no longer be promoted (live at or above it, its binding
-    gone, its artifact expired), never its own promotion (R66). Any other: its condition was
-    read, and this decision does not report it."""
+    completed attempt of that request succeeded. binding-<R>: R's binding now verifies, or its
+    abandonment is acknowledged (R74). promote-refused-<set>: the set can no longer be promoted
+    (live at or above it, its binding gone, its artifact expired), never its own promotion (R66).
+    Any other: its condition was read, and this decision does not report it."""
     if m := _BUILD_REPORT.fullmatch(key):
         last = _newest_terminal(run for run in state.runs if _kind_target(run) == [m[1], m[2]])
         return last is not None and last.conclusion == "success"
@@ -1291,7 +1293,8 @@ def _cleared(state: WatchState, key: str, usable: set[int], unknown: frozenset[s
     if m := _SET_REPORT.fullmatch(key):
         family, number = m[1], int(m[2])
         if family == "binding":
-            return number in state.acknowledged
+            # R74: a set caught mid-upload is usable once its binding verifies.
+            return number in state.acknowledged or number in usable
         if family == "promote-refused":
             live = state.live
             return ((live is not None and live.set >= number) or number not in usable

@@ -988,6 +988,9 @@ class DecideTest(unittest.TestCase):
         for what, state in {
             "its artifact gone": with_candidate(s, n, current=True, available=False),
             "not resolving": with_candidate(s, n, current=True, resolves=False),
+            # R76: a set whose promotion promote.sh refused covers nothing (as R67).
+            "its promotion refused": replace(with_candidate(s, n, current=True),
+                                             open_reports={"promote-refused-161"}),
         }.items():
             with self.subTest(what):
                 self.assertEqual(self.decided(state), relink)
@@ -1410,6 +1413,10 @@ class DecideTest(unittest.TestCase):
         exact = replace(moved, records_table={RECIPES: rows})
         self.assertEqual(self.decided(exact), [built(candidate_request(s.live)),
                                                reported("record-move-style")])
+        # The style has had no exact row since #301, so its report has only the general text.
+        body = self.report(exact, "record-move-style").body
+        self.assertIn("docs/parts/gate.md", body)
+        self.assertNotIn("#301", body)
 
     def test_unbound_record_move_does_not_hold(self):
         s = move_in_testing(no_candidates(base(LIVE)))
@@ -1842,6 +1849,16 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.decided(replace(s, acknowledged={159})), [reported("binding-158")])
         self.assertEqual(self.decided(replace(s, binding_errors={})), [])
 
+    def test_binding_report_resolves_once_the_set_verifies(self):
+        # R74: gather records a binding error for a set caught mid-upload. Once its binding
+        # verifies, the set is usable again and binding-<R> is resolved, with no
+        # acknowledgement.
+        s = replace(base(LIVE), open_reports={"binding-160"})
+        self.assertEqual(self.decided(s), [resolved("binding-160")])
+        # Positive control: while 160 is still a binding error, it stays open and reported.
+        caught = replace(s, binding_errors={160: "set-160.db is not listed yet"})
+        self.assertEqual(self.decided(caught), [reported("binding-160")])
+
     def test_same_commit_fork_update_relanes(self):
         live = no_candidates(base(LIVE))
         pf2 = retagged(renumbered(snapshot(), 160), KWIN, "v6.8.4-pf2")
@@ -2258,23 +2275,27 @@ class DecideTest(unittest.TestCase):
         after = replace(made, live=s161, live_resolution=OK)
         self.assertEqual(self.decided(after), [built(candidate_request(s161, "testing")), MOVE])
 
-        # Trigger B: approved 160, live's three commits, built in testing, holds the
-        # testing-only move (rule 7a, the lead) but links kconfig 6.33.0, which [extra] has
-        # moved past (rule 2a). Covered by its lead, the request is not built.
+        # Trigger B: approved 160, live's three commits, built in testing, records the
+        # testing-only move but links kconfig 6.33.0, which [extra] has moved past (rule 2a).
+        # Rule 2 can never promote it, so it holds nothing (R75): rule 7a's testing request, the
+        # lead of the one request it makes with 160's relink, is built once.
         c = holder(160, change={"linked.kconfig": "6.33.0"})
         b = with_status(with_extra(with_candidate(move_in_testing(live), c, current=True),
                                    {"kconfig": "6.34.0"}), KW, KWIN, ARCH, description="set=160")
-        self.assertEqual(self.decided(b), [reported("relink-160")])
-        # A testing set of that request, built anyway (161, linking kdecoration 6.8.5 and
-        # kconfig 6.34.0), changes nothing: no Build, and it waits for its lane.
+        self.assertEqual(self.decided(b), [built(testing), reported("relink-160"), MOVE])
+        # With that testing set present (161: kdecoration 6.8.5 and kconfig 6.34.0, current, only
+        # behind [extra]), it holds the move and awaits its lane: no Build again.
         t161 = holder(161, change={"linked.kconfig": "6.34.0"})
         self.assertEqual(self.decided(with_candidate(b, t161, current=True)),
                          [reported("relink-160"), MOVE])
-        # The lead's cover decides whether the database is kept: approved 160 holds the move, so
-        # a green branch is built even while 161, the relink, awaits its lane (R68).
+        # Positive control: a holder only behind [extra] still holds the testing move. With
+        # [extra] at kconfig 6.32.0, approved 160 is behind for kconfig too, and nothing is due.
+        self.assertEqual(self.decided(with_extra(b, {"kconfig": "6.32.0"})), [])
+        # 160's relink, built against [extra] and awaiting its lane, holds no testing move: the
+        # testing request goes first, and a green branch waits.
         relink = with_candidate(with_branch(b, "candidate/6.8.5-pf1", K3), renumbered(
             snapshot(), 161, {"target": "extra", "linked.kconfig": "6.34.0"}), current=True)
-        self.assertEqual(self.decided(relink), [built(discovered("v6.8.5-pf1", K3))])
+        self.assertEqual(self.decided(relink), [built(testing), MOVE, DEFERRED])
         # Positive control: 160 built before the testing move (it records kdecoration 6.8.4)
         # holds nothing, so the lead is uncovered and the request is built at its target.
         old = holder(160, "6.8.4", change={"linked.kconfig": "6.33.0"})

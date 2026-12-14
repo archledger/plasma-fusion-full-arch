@@ -216,8 +216,11 @@ def outcome(env: Mapping[str, str]) -> tuple[str | None, str, str] | None:
             f"{n}. Check `gh api repos/OWNER/NAME/releases/latest` and "
             f"releases/latest/download/set.json. If live-{n} is published, latest and serves its "
             f"own set.json, live is fine as it is. If live-{n} is still a draft and {earlier}, "
-            f"treat it as exit 2: delete the draft live-{n}, and the watch promotes set {n} "
-            f"afresh. If live-{n} is wrong, {rollback}. Do not rerun the promote job: it signs "
+            f"treat it as exit 2: delete the draft live-{n} (`gh release delete live-{n}`). "
+            f"Until it is gone, the next watch proposes set {n} again, signs it once more, and "
+            f"publish-live.sh stops at the draft (exit 5 or 2), which opens promote-refused-{n}; "
+            "once the draft is deleted, close that issue to promote it afresh. If "
+            f"live-{n} is wrong, {rollback}. Do not rerun the promote job: it signs "
             f"again, and publish-live.sh stops at a published live-{n} whose signatures differ. "
             f"See {RECOVER}.")
     if live == "13":

@@ -1990,7 +1990,9 @@ class WatchWorkflowTest(unittest.TestCase):
                                            "previous": "157"})
                 self.assertIn(words, read["summary"])
                 if live in (6, 13):
-                    self.assertNotIn("refused", read["summary"])
+                    # Never called refused; exit 6 only names the issue a later refusal opens.
+                    self.assertNotIn("refused",
+                                     read["summary"].replace("promote-refused-160", ""))
 
 
 class PinTest(unittest.TestCase):
