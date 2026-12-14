@@ -7,8 +7,9 @@ owner's tags through tags.verify_tag. A set is read with the functions bin/promo
 with (A6), so the two cannot read one differently.
 
 - live: the newest published live-<P>, GitHub's latest, verified against the pinned repository key
-  (promote.read_live). live_previous, the newest live release below it, is verified the same way,
-  and read only when live is a rebuild: decide reads it for nothing else (rule 4's report).
+  (promote.read_live). live_previous, the newest live release below it that is no Qt rebuild,
+  is read only when live is a rebuild: decide reads it for nothing else (rule 4's report). Each
+  release it walks back over, rebuilds included, is verified the same way (R79).
 - Every set-<R>.json on candidates, from the complete asset listing. A throwaway trial set is
   skipped. Any other is kept only with its verified binding (promote.candidate_files, record_of,
   check_binding, check_pf_tag), else its number and why go to binding_errors. Then its artifact
@@ -146,13 +147,16 @@ def state(now: datetime, first_promote: int | None) -> WatchState:
 
 
 def _previous(releases: str, number: int, verifier: Verifier, directory: Path) -> Manifest | None:
-    """The newest published live release below live set NUMBER, verified, or None."""
+    """The newest published live release below live set NUMBER that is no Qt rebuild, or None
+    (R79): after two rebuilds, the second's refreshed records are still compared with the set
+    the lane approved. Each release walked back over is verified."""
     listed = published_live(release_list(releases))
-    older = [n for n in listed if n < number]
-    if not older:
-        return None
-    p = max(older)
-    return download_baseline(REPO, p, listed[p], verifier, directory).manifest
+    directory.mkdir()
+    for p in sorted((n for n in listed if n < number), reverse=True):
+        manifest = download_baseline(REPO, p, listed[p], verifier, directory / str(p)).manifest
+        if manifest.kind != "rebuild":
+            return manifest
+    return None
 
 
 # --- The candidates release ---

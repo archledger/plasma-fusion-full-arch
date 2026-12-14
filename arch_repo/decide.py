@@ -73,7 +73,7 @@ from .manifest import (
 from .promote import Aged, created, names, required, verified
 from .publish import DECIMAL, KWIN_REPO, PF_REPO, SHA, rule
 from .tags import TagCheck, is_tag_name
-from .versions import classify, upstream, vercmp
+from .versions import classify, parse_dep, upstream, vercmp
 
 # The words of a title that name the value after them, by position.
 _LABELS = {3: "kwin", 6: "pf", 9: "recipes", 11: "live", 13: "expect"}
@@ -131,7 +131,9 @@ class WatchState:
 
     now: datetime
     live: Manifest | None
-    live_previous: Manifest | None  # the newest live-<P> release older than live
+    # The newest live-<P> release older than live that is no Qt rebuild (R79), read when live is
+    # a rebuild; rule 4's report compares live's records with it.
+    live_previous: Manifest | None
     current: dict[str, int]  # candidates database to the set it holds
     candidates: dict[int, Manifest]  # verified repository-key candidates only
     binding_errors: dict[int, str]
@@ -415,9 +417,10 @@ def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources,
     eligible under rule 2, without its reason or the owner's selection: resolving from its own
     database, its records table, an [extra] result for every name asked for it, no link gap and
     no stale record. With WAITING (rules 7 and 8 alone; not rule 6, R69) a testing or beta set
-    may instead only wait for [extra]: links behind with none past, its Plasma ahead of
-    plasma-workspace, and records ahead of [extra] (built against what testing has); a record
-    behind [extra] is stale."""
+    may instead only wait for [extra]: a resolution failing only on what [extra] has not reached
+    (_waits_to_resolve, R78), links behind with none past, its Plasma ahead of plasma-workspace,
+    and records ahead of [extra] (built against what testing has); a record behind [extra] is
+    stale."""
     live, versions = state.live, state.extra_versions
     if (s.sources != sources or state.artifact_ok.get(s.set) is not True
             or promote_refused(s.set) in state.open_reports
@@ -425,21 +428,43 @@ def _covers(state: WatchState, s: Manifest, verdicts: dict, sources: Sources,
         return False
     if not (_current(state, s) or _approved(verdicts, s)):
         return False
+    waits = waiting and s.target in ("testing", "kde-unstable")
     resolution = state.candidate_resolution.get(s.set)
     rows = state.records_table.get(s.sources.recipes.commit)
-    if resolution is None or not resolution.ok or rows is None:
+    if resolution is None or rows is None or not (
+            resolution.ok or (waits and _waits_to_resolve(state, s))):
         return False
     asked = names(s, rows)
     if any(name not in versions for name in asked) or any(
             versions[name] is None for name in asked if name not in s.linked):
         return False
-    waits = waiting and s.target in ("testing", "kde-unstable")
     gaps = link_gaps(s, versions)
     if gaps.past or (gaps.behind and not waits) or (
             vercmp(s.pins["plasma"], versions["plasma-workspace"]) > 0 and not waits):
         return False
     return not any(not (waits and vercmp(recorded, available) > 0)
                    for _, _, recorded, available in stale_records(s, rows, versions))
+
+
+def _waits_to_resolve(state: WatchState, s: Manifest) -> bool:
+    """R78: whether S's failed resolution against [extra] (gather resolves every set there) is
+    only a wait for [extra]: each unsatisfied entry is NAME OP VER (versions.parse_dep), NAME a
+    package S links or one of its Qt modules, and [extra]'s upstream version of NAME exists and is
+    older than VER. Any other entry, or one that does not parse, is a failure."""
+    resolution = state.candidate_resolution.get(s.set)
+    if resolution is None or resolution.ok:
+        return False
+    for text in resolution.unsatisfied:
+        try:
+            dep = parse_dep(text)
+        except ValueError:
+            return False
+        available = state.extra_versions.get(dep.name)
+        if (dep.version is None or available is None
+                or (dep.name not in s.linked and dep.name not in s.pins["qt_modules"])
+                or vercmp(upstream(available), dep.version) >= 0):
+            return False
+    return True
 
 
 def _kept(promoted: Manifest | None, fork: str, tag: str | None) -> bool:
@@ -859,9 +884,10 @@ def _qualifies(state: WatchState, c: Manifest) -> bool:
 def _recovery(state: WatchState, c: Manifest, verdicts: dict) -> str | None:
     """Why qualifying set C needs a fresh set (rule 7), or None. Its artifact expired: both owner
     tags suffice (no status, resolution, record or link is read). Its artifact there: approved
-    and failing to resolve from its own database, or at or below live; or a strictly newer fork
-    at live's three commits, both tags verified, below live, not current and no longer approved
-    by the newest fork Arch status, which the lane cannot retest."""
+    and failing to resolve from its own database, other than a wait for [extra] (R78), or at or
+    below live; or a strictly newer fork at live's three commits, both tags verified, below live,
+    not current and no longer approved by the newest fork Arch status, which the lane cannot
+    retest."""
     live, available = state.live, state.artifact_ok.get(c.set)
     if available is False:
         return "its artifact has expired" if _tags_ok(state, c) else None
@@ -869,7 +895,9 @@ def _recovery(state: WatchState, c: Manifest, verdicts: dict) -> str | None:
         return None
     if _approved(verdicts, c):
         resolution = state.candidate_resolution.get(c.set)
-        if resolution is not None and not resolution.ok:
+        # R78: a wait for [extra] is no failure ("such a wait does not itself trigger recovery").
+        if (resolution is not None and not resolution.ok
+                and not _waits_to_resolve(state, c)):
             return "it no longer resolves from its own database"
         if live is not None and c.set <= live.set:
             return f"it is not above live set {live.set}, so rule 2 cannot promote it"

@@ -1849,6 +1849,79 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.decided(replace(s, acknowledged={159})), [reported("binding-158")])
         self.assertEqual(self.decided(replace(s, binding_errors={})), [])
 
+    def test_waiting_set_that_fails_to_resolve_covers_its_request(self):
+        # R78: gather resolves every set against [extra], so a testing set built against a newer
+        # Qt than [extra] has fails to resolve. When each unsatisfied entry is a package it links
+        # or a Qt module it pins, at a version [extra] has not reached, that is a wait for
+        # [extra]: rules 7 and 8 still let it cover (testing and beta sets only).
+        s = with_branch(no_candidates(base(LIVE)), "candidate/6.8.5-pf1", K3)
+        request = discovered("v6.8.5-pf1", K3)
+        self.assertEqual(self.decided(s), [built(request)])
+        made = against_qt(retagged(renumbered(snapshot(), 161), K3, "v6.8.5-pf1"), "6.12.2")
+        waits = [f"{q}=6.12.2" for q in QT]
+        done = with_candidate(with_run(s, request.title(), "completed", "success", age=2 * HOUR),
+                              made, current=True)
+        waiting = replace(done, candidate_resolution={161: Resolution(False, waits)})
+        self.assertEqual(self.decided(waiting), [])
+        self.assertEqual(self.decided(replace(waiting, candidate_resolution={
+            161: Resolution(False, ["qt6-base=6.12.2"])})), [])
+        # Positive controls: any other entry is a failure, and the request is built again.
+        for what, unsatisfied in {
+            "a soname [extra] does not lag on": [*waits, "libinput.so=10-64"],
+            "a version [extra] is past": ["qt6-base=6.12.0"],
+            "a package it neither links nor pins": ["plasma-nm>=6.8.80"],
+            "an entry that does not parse": ["qt6-base 6.12.2"],
+        }.items():
+            with self.subTest(what):
+                state = replace(done, candidate_resolution={161: Resolution(False,
+                                                                            unsatisfied)})
+                self.assertEqual(self.decided(state), [built(request)])
+        # A set built against [extra] may not wait (rules 7 and 8 let testing and beta sets
+        # alone).
+        extra = with_candidate(waiting, changed_manifest(made, {"target": "extra"}),
+                               current=True)
+        extra = replace(extra, candidate_resolution={161: Resolution(False, waits)})
+        self.assertEqual(self.decided(extra), [built(request)])
+
+    def test_waiting_set_is_not_recovered_for_its_resolution(self):
+        # R78: approved 160, built in testing against Qt 6.12.2, fails to resolve against [extra]
+        # (6.12.1) only for its Qt pins. Such a wait triggers no recovery; rule 2 still needs it
+        # to resolve before promoting it.
+        f = base(FORK_UPDATE)
+        c = against_qt(f.candidates[160], "6.12.2")
+        s = with_candidate(f, c, current=True)
+        waiting = replace(s, candidate_resolution={160: Resolution(
+            False, [f"{q}=6.12.2" for q in QT])})
+        self.assertEqual(self.decided(waiting), [])
+        # Positive control: a genuine failure is recovered.
+        failed = replace(s, candidate_resolution={160: Resolution(
+            False, ["libinput.so=10-64"])})
+        self.assertEqual(self.decided(failed), [built(candidate_request(c)),
+                                                reported("relane-160")])
+        # Once [extra] has Qt 6.12.2 and the set resolves, it is promoted.
+        moved = with_extra(s, {q: "6.12.2" for q in QT})
+        self.assertEqual(self.decided(moved), [promoted(moved, 160, *FORK)])
+
+    def test_record_refreshed_report_after_two_rebuilds(self):
+        # R79: after two Qt rebuilds, live_previous is the newest older live set that is no
+        # rebuild (gather walks past rebuilds). Live 159, the second rebuild, records what 158
+        # did; against 157 its decoration record changed, so the report stays until the lane
+        # passes with set=159.
+        old = base(LIVE)
+        change = {"kind": "rebuild", "built_from": "tag", "target": "extra", "approval": [],
+                  "records.decoration.kdecoration": "6.8.5", "linked.kdecoration": "6.8.5"}
+        r159 = renumbered(old.live, 159, change)
+        s = replace(move_in_extra(no_candidates(old)), live=r159, live_previous=old.live,
+                    open_reports={"record-refreshed-by-qt-rebuild"})
+        key = "record-refreshed-by-qt-rebuild"
+        self.assertEqual(self.decided(s), [reported(key)])
+        for description in ("set=158", "set=157"):
+            with self.subTest(description):
+                earlier = with_status(s, KW, KWIN, ARCH, description=description, age=HOUR)
+                self.assertEqual(self.decided(earlier), [reported(key)])
+        passed = with_status(s, KW, KWIN, ARCH, description="set=159", age=HOUR)
+        self.assertEqual(self.decided(passed), [resolved(key)])
+
     def test_binding_report_resolves_once_the_set_verifies(self):
         # R74: gather records a binding error for a set caught mid-upload. Once its binding
         # verifies, the set is usable again and binding-<R> is resolved, with no

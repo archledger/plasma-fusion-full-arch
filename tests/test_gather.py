@@ -322,12 +322,13 @@ class GatherCase(unittest.TestCase):
             check=True).stdout)
         with mock.patch.dict(os.environ, GNUPGHOME=str(cls.gnupg)):
             # Live set 157 from set-157.json's sources; the same linking old-lib, which only
-            # it needs (Task 10's fixture); and 158, a Qt rebuild of 157.
+            # it needs (Task 10's fixture); 158, a Qt rebuild of 157; and 159, another.
             cls.l157 = cls.make_live("l157", 157, "approval=one")
             cls.l157_old = cls.make_live("l157-old", 157, "approval=one",
                                          "depends=plasma-fusion-style:old-lib",
                                          "linked.old-lib=1.0")
             cls.l158 = cls.make_live("l158", 158, rebuild=True)
+            cls.l159 = cls.make_live("l159", 159, rebuild=True)
 
     @classmethod
     def make_live(cls, name: str, number: int, *edits: str, rebuild: bool = False) -> Path:
@@ -921,6 +922,26 @@ class GatherTest(GatherCase):
         s = self.gather()
         self.assertEqual((s.live.set, s.live_previous), (157, None))
         self.assertEqual(self.endpoints().count(f"repos/{REPO}/releases?per_page=100"), 1)
+
+    def test_live_previous_walks_back_past_rebuilds(self):
+        # R79: after two Qt rebuilds (158, 159) of promoted 157, live_previous is 157, the newest
+        # older live set that is no rebuild. 158, walked past, is verified as well.
+        self.put_live(self.l157, 157, latest=False)
+        self.put_live(self.l158, 158, latest=False)
+        self.put_live(self.l159, 159)
+        s = self.gather()
+        self.assertEqual((s.live.set, s.live.kind), (159, "rebuild"))
+        self.assertEqual(s.live_previous, load((self.l157 / "set.json").read_text()))
+        listed = self.endpoints()
+        for release in (1158, 1157):
+            self.assertIn(f"repos/{REPO}/releases/{release}/assets?per_page=100", listed)
+        # A walked-past rebuild that does not verify stops the read: live-158 serving 159's
+        # set.json.
+        other = (self.l159 / "set.json").read_bytes()
+        self.world.assets[1158] = [[i, name, other if name == "set.json" else data]
+                                   for i, name, data in self.world.assets[1158]]
+        with self.assertRaises(ValueError):
+            self.gather()
 
 
 def fork_ci(number: int, branch: str, head: str, conclusion: str) -> dict:
