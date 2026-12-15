@@ -8,9 +8,9 @@ repo-add for the live sets tests/promote_world.py makes; vercmp comes with pacma
 - gh: a fake first on PATH answers each call from the World's table of exact arguments, with two
   defaults (no status on a commit, no file at a commit), logs every call and fails any other:
   an unexpected read fails the test.
-- bin/resolve.sh and bin/arch-versions.sh: fakes in a tree that livecheck.ROOT points at during a
-  test. Each logs its arguments (resolve.sh also the SHA-256 of the database it was given) and
-  answers from the World.
+- bin/resolve.sh, bin/arch-versions.sh and recipes.ref: fakes in a tree that livecheck.ROOT and
+  gather.ROOT point at during a test. Each probe logs its arguments (resolve.sh also the SHA-256
+  of the database it was given) and answers from the World.
 - tags.verify_tag: a fake that logs what it checks and answers from the World's tags.
 - curl, git and pacman: sentinels first on PATH that log any call and fail. gather runs none.
 - The repository key is disposable, in a temporary GNUPGHOME. It signs the live sets that
@@ -363,6 +363,7 @@ class GatherCase(unittest.TestCase):
         (tree / "bin").mkdir(parents=True)
         (tree / "bin/arch-versions.sh").write_text(FAKE_VERSIONS)
         (tree / "bin/resolve.sh").write_text(FAKE_RESOLVE)
+        (tree / "recipes.ref").write_text(f"{RECIPES}\n")
         for path in (*fakebin.iterdir(), *(tree / "bin").iterdir()):
             path.chmod(0o755)
         self.world = World(self.dir / "world")
@@ -371,6 +372,7 @@ class GatherCase(unittest.TestCase):
                                           GH_WORLD=str(self.world.folder),
                                           PROBE_WORLD=str(self.world.folder)))
         self.enterContext(mock.patch.object(livecheck, "ROOT", tree))
+        self.enterContext(mock.patch.object(gather, "ROOT", tree))
         self.enterContext(mock.patch.object(gather, "KEYS", self.keys))
         self.enterContext(mock.patch.object(gather, "ABANDONED", self.abandoned))
         self.enterContext(mock.patch.object(gather, "verify_tag", self.verify_tag))
