@@ -10,9 +10,11 @@ from the maintained KWin fork (archledger/kwin), the seven `plasma-fusion` packa
 it, and the `plasma-fusion-full` metapackage that holds them together. GitHub Actions builds,
 signs and publishes them from this repository.
 
-Status: two throwaway sets passed installation and upgrade trials. The repository-key candidate
-still needs its own trial. Live publication is implemented but has never run: the first live set
-waits for the owner's approval of its promotion.
+Status: **live** since Plasma Fusion `v0.10.0` (`live-107`, shipping `kwin-fusion` from
+`archledger/kwin` `v6.8.4-pf1` with the seven `plasma-fusion` packages and `plasma-fusion-full`).
+To install on Arch Linux, use the [Plasma Fusion installer](https://github.com/archledger/plasma-fusion#install)
+with `--full`, and read [`docs/full-profile.md`](https://github.com/archledger/plasma-fusion/blob/main/docs/full-profile.md)
+before switching from stock KWin.
 
 ## Why a separate repository
 
@@ -47,7 +49,7 @@ later may not install the packages those checks resolved.
 
 Each live publication is a new release, so `releases/latest/download` switches the database, its
 signature and the packages at once. There is no `SigLevel` line: Arch's default requires signed
-packages, and the installer is to add this repository's key with `pacman-key --add` and
+packages, and the installer adds this repository's key with `pacman-key --add` and
 `--lsign-key`.
 
 The candidates, for the test lanes: `[plasma-fusion-full-candidates]` for sets built against
