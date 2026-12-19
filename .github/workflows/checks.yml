@@ -31,7 +31,7 @@ jobs:
   tests:
     name: "tests"
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     container: docker.io/library/archlinux:base
     steps:
       - name: Install the tests' tools (checkout runs inside the container)

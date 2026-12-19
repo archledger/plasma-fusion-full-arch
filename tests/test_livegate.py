@@ -14,7 +14,7 @@ import json
 import unittest
 from pathlib import Path
 
-from arch_repo.livegate import qt_pins
+from arch_repo.livegate import Baseline, check_rebuild, qt_pins
 from arch_repo.manifest import load
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -58,6 +58,55 @@ class QtPinsTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, f"plasma-fusion: {text} is not the exact "
                                                         "Qt pin qt6-declarative=6.12.1"):
                     qt_pins(self.manifest, depends)
+
+
+class CheckRebuildTest(unittest.TestCase):
+    @staticmethod
+    def _manifest(set_num: int, *, kind: str = "candidate", launcherentry: bool = True,
+                  le_ver: str = "0.9.1", qt: str = "6.12.1"):
+        d = json.loads((FIXTURES / "set-157.json").read_text())
+        d["set"] = set_num
+        d["kind"] = kind
+        d["target"] = "extra"
+        d["built_from"] = "tag" if kind == "rebuild" else "commit"
+        d["pins"]["qt"] = qt
+        for m in d["pins"]["qt_modules"]:
+            d["built_against"][m] = qt
+        for p in d["packages"]:
+            ver = p["version"].rsplit("-", 1)[0]
+            p["version"] = f"{ver}-{set_num}"
+            p["file"] = f"{p['name']}-{p['version']}-{p['arch']}.pkg.tar.zst"
+        if launcherentry:
+            d["records"]["launcherentry"] = {"qt": qt}
+            style = next(p for p in d["packages"] if p["name"] == "plasma-fusion-style")
+            d["packages"].append(dict(
+                style,
+                name="plasma-fusion-launcherentry",
+                version=f"{le_ver}-{set_num}",
+                file=f"plasma-fusion-launcherentry-{le_ver}-{set_num}-x86_64.pkg.tar.zst",
+            ))
+        return load(json.dumps(d))
+
+    def test_ten_package_rebuild_and_package_set_mismatch(self):
+        old = self._manifest(157, launcherentry=True, qt="6.12.1")
+        live_qt = dict.fromkeys(old.pins["qt_modules"], "6.12.1")
+        new_qt = dict.fromkeys(old.pins["qt_modules"], "6.12.2")
+        live = Baseline(old, {}, live_qt)
+        inputs = {
+            "live_set": "157",
+            "expect": " ".join(f"{m}=6.12.2" for m in sorted(old.pins["qt_modules"])),
+        }
+        rebuilt = self._manifest(158, kind="rebuild", launcherentry=True, qt="6.12.2")
+        self.assertEqual(check_rebuild(live, rebuilt, new_qt, inputs), new_qt)
+
+        nine = self._manifest(158, kind="rebuild", launcherentry=False, qt="6.12.2")
+        with self.assertRaisesRegex(ValueError, "same packages as live"):
+            check_rebuild(live, nine, new_qt, inputs)
+
+        wrong_le = self._manifest(158, kind="rebuild", launcherentry=True, le_ver="0.9.2",
+                                  qt="6.12.2")
+        with self.assertRaisesRegex(ValueError, "plasma-fusion-launcherentry: pkgver 0.9.2"):
+            check_rebuild(live, wrong_le, new_qt, inputs)
 
 
 if __name__ == "__main__":

@@ -3,9 +3,10 @@
 """A set's manifest, set.json (schema 1), and what it links and records.
 
 load() checks every field and the rules between them, and names the field it refuses in a
-ManifestError ("sources.kwin.commit: ..."). A set is exactly nine packages at pkgrel R, the
-set number: kwin-fusion, the seven Plasma Fusion packages and plasma-fusion-full. pins and
-built_against are pins.sh's output (archledger/plasma-fusion, packaging/arch/full-repo/).
+ManifestError ("sources.kwin.commit: ..."). A set is kwin-fusion, the Plasma Fusion packages
+(seven before 0.12.0, eight from 0.12.0 with plasma-fusion-launcherentry) and plasma-fusion-full,
+all at pkgrel R, the set number. pins and built_against are pins.sh's output
+(archledger/plasma-fusion, packaging/arch/full-repo/).
 """
 
 import json
@@ -26,11 +27,16 @@ KINDS = ("candidate", "rebuild")
 TARGETS = ("extra", "testing", "kde-unstable")
 SIGNINGS = ("repo", "throwaway")
 SOURCES = ("kwin", "plasma_fusion", "recipes")
-# The six compiled parts, each packaged as plasma-fusion-<part> and recording what it was built
-# against in /usr/share/plasma-fusion/built-against/<part>.
-PARTS = ("decoration", "settings", "navigation", "quicklook", "copytext", "style")
-SEVEN = ("plasma-fusion", *(f"plasma-fusion-{part}" for part in PARTS))
-SET_NAMES = ("kwin-fusion", *SEVEN, "plasma-fusion-full")
+# The compiled parts, each packaged as plasma-fusion-<part> and recording what it was built
+# against in /usr/share/plasma-fusion/built-against/<part>. Sets before Plasma Fusion 0.12.0
+# (#361) omit launcherentry; existing live and archived manifests keep those six parts, while
+# new sets include all seven.
+CORE_PARTS = ("decoration", "settings", "navigation", "quicklook", "copytext", "style")
+OPTIONAL_PARTS = ("launcherentry",)
+PARTS = (*CORE_PARTS, *OPTIONAL_PARTS)
+SEVEN = ("plasma-fusion", *(f"plasma-fusion-{part}" for part in CORE_PARTS))
+EIGHT = ("plasma-fusion", *(f"plasma-fusion-{part}" for part in PARTS))
+SET_NAMES = ("kwin-fusion", *EIGHT, "plasma-fusion-full")
 # pins.sh's "pins" keys; its "built_against" is a manifest field of its own.
 PINS_KEYS = ("qt", "qt_modules", "plasma", "bounds", "plasma_deps", "plasma_watched",
              "plasma_group", "plasma_held_depends", "plasma_held_conflicts", "epoch", "so")
@@ -269,10 +275,11 @@ def _pins(value: object) -> dict:
 def _records(value: object) -> dict[str, dict[str, str]]:
     if not isinstance(value, dict):
         _fail("records", "not a map of parts to their records")
-    missing = [part for part in PARTS if part not in value]
+    missing = [part for part in CORE_PARTS if part not in value]
     others = [part for part in value if part not in PARTS]
     if missing or others:
-        _fail("records", f"the parts are {list(PARTS)}: missing {missing}, not parts {others}")
+        _fail("records", f"the core parts are {list(CORE_PARTS)} (optional: "
+              f"{list(OPTIONAL_PARTS)}): missing {missing}, not parts {others}")
     for part, record in value.items():
         if not isinstance(record, dict) or not record:
             _fail(f"records.{part}", "empty or not a map of keys to versions")
@@ -283,7 +290,14 @@ def _records(value: object) -> dict[str, dict[str, str]]:
     return value
 
 
-def _packages(value: object, r: int) -> list[Package]:
+def _expected_packages(records: dict[str, dict[str, str]]) -> tuple[str, ...]:
+    """The package names expected for a set whose compiled parts are RECORDS' keys."""
+    return ("kwin-fusion", "plasma-fusion",
+            *(f"plasma-fusion-{part}" for part in PARTS if part in records),
+            "plasma-fusion-full")
+
+
+def _packages(value: object, r: int, expected: tuple[str, ...]) -> list[Package]:
     if not isinstance(value, list):
         _fail("packages", "not a list")
     out = []
@@ -303,10 +317,10 @@ def _packages(value: object, r: int) -> list[Package]:
         out.append(Package(**p))
     names = [p.name for p in out]
     twice = sorted({n for n in names if names.count(n) > 1})
-    missing = [n for n in SET_NAMES if n not in names]
-    others = [n for n in names if n not in SET_NAMES]
+    missing = [n for n in expected if n not in names]
+    others = [n for n in names if n not in expected]
     if twice or missing or others:
-        _fail("packages", "not exactly kwin-fusion, the seven Plasma Fusion packages and "
+        _fail("packages", "not exactly kwin-fusion, the Plasma Fusion packages and "
               f"plasma-fusion-full: missing {missing}, more than once {twice}, "
               f"not of a set {others}")
     return out
@@ -376,7 +390,7 @@ def load(text: str) -> Manifest:
     records = _records(d["records"])
     linked = _versions(d["linked"], "linked")
     image = _match(d["image"], _IMAGE, "image", "an image by digest (…@sha256:<64 hex>)")
-    packages = _packages(d["packages"], r)
+    packages = _packages(d["packages"], r, _expected_packages(records))
     run_url = _match(d["run_url"], _RUN_URL, "run_url",
                      "https://github.com/OWNER/NAME/actions/runs/<id>")
     built_at = _time(d["built_at"], "built_at")
