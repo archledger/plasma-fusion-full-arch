@@ -17,10 +17,10 @@ from dataclasses import replace
 from pathlib import Path
 
 from arch_repo.manifest import (
+    CORE_PARTS,
     DB_BETA,
     DB_CANDIDATES,
     DB_LIVE,
-    PARTS,
     Approval,
     LinkGaps,
     ManifestError,
@@ -180,6 +180,28 @@ class LoadTest(unittest.TestCase):
         d["packages"].append(package(d, "kwin-fusion"))
         self.assertRefused(d, "packages")
 
+    def test_load_accepts_ten_package_set_with_launcherentry(self):
+        d = fixture()
+        d["records"]["launcherentry"] = {"qt": "6.12.1"}
+        d["packages"].append(dict(
+            package(d, "plasma-fusion-style"),
+            name="plasma-fusion-launcherentry",
+            file="plasma-fusion-launcherentry-0.9.1-157-x86_64.pkg.tar.zst",
+        ))
+        m = load(json.dumps(d))
+        self.assertEqual(load(dump(m)), m)
+        self.assertEqual(len(m.packages), 10)
+        self.assertIn("launcherentry", m.records)
+        # Missing package when launcherentry record is present is refused.
+        no_pkg = json.loads(dump(m))
+        no_pkg["packages"] = [p for p in no_pkg["packages"]
+                              if p["name"] != "plasma-fusion-launcherentry"]
+        self.assertRefused(no_pkg, "packages")
+        # Extra launcherentry package without its record is refused.
+        no_rec = json.loads(dump(m))
+        del no_rec["records"]["launcherentry"]
+        self.assertRefused(no_rec, "packages")
+
     def test_load_rejects_missing_records_or_image(self):
         d = fixture()
         del d["records"]["decoration"]
@@ -302,9 +324,13 @@ class RecordsTest(unittest.TestCase):
         return stale_records(self.m, self.table, dict(self.extra, **versions))
 
     def test_the_real_records_table_loads(self):
-        # The six parts and the * row for Qt, as plasma-fusion's records.tsv has them.
-        self.assertEqual({row.part for row in self.table}, {*PARTS, "*"})
+        # The six explicit parts and the * row for Qt (which covers launcherentry too).
+        self.assertEqual({row.part for row in self.table}, {*CORE_PARTS, "*"})
         self.assertEqual(len(self.table), 7)
+        with_le = load_records(RECORDS_TSV + "launcherentry\tkf\tkconfig\tignore\n")
+        self.assertEqual(with_le[-1], RecordRow("launcherentry", "kf", "kconfig", "ignore"))
+        with self.assertRaises(ValueError):
+            load_records(RECORDS_TSV + "launcherentry\tqt\tqt6-base\tpinned\n")
 
     def test_a_row_for_no_part_is_refused(self):
         lines = len(RECORDS_TSV.splitlines())
@@ -464,6 +490,19 @@ class WriteManifestTest(unittest.TestCase):
 
     def test_refuses_a_rebuild_against_testing(self):
         self.assertRefusedWith(self.run_script(kind="rebuild", target="testing"), "target")
+
+    def test_writes_ten_package_set_with_launcherentry(self):
+        name = "plasma-fusion-launcherentry"
+        file = f"{name}-0.9.1-157-x86_64.pkg.tar.zst"
+        content = f"package {name}".encode()
+        (self.pkgdir / file).write_bytes(content)
+        self.digests[name] = hashlib.sha256(content).hexdigest()
+        self.inputs["records"] = {**self.d["records"], "launcherentry": {"qt": "6.12.1"}}
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        m = load((self.pkgdir / "set.json").read_text())
+        self.assertEqual(len(m.packages), 10)
+        self.assertEqual({p.name: p.sha256 for p in m.packages}, self.digests)
 
 
 if __name__ == "__main__":

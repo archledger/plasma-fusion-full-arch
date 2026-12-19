@@ -45,7 +45,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .live import Verifier
-from .manifest import DB_LIVE, SEVEN, SOURCES, Manifest, load, no_repeated_keys, parse_expect
+from .manifest import DB_LIVE, SOURCES, Manifest, load, no_repeated_keys, parse_expect
 from .publish import (
     DECIMAL, REPO, check_packages, check_request, check_xdata, digest, files, package_source,
     pkginfo, regular, rule,
@@ -238,7 +238,10 @@ def check_rebuild(live: Baseline, rebuilt: Manifest, rebuilt_qt: dict[str, str],
         if a != b:
             raise ValueError(f"sources.{name}: the rebuild's {b.repo}@{b.commit} ({b.tag}) is not "
                              f"live set {old.set}'s {a.repo}@{a.commit} ({a.tag})")
-    for name in ("kwin-fusion", *SEVEN):
+    old_names = {p.name for p in old.packages}
+    if {p.name for p in rebuilt.packages} != old_names:
+        raise ValueError("the rebuild does not hold the same packages as live")
+    for name in sorted(old_names - {"plasma-fusion-full"}):
         if pkgver(rebuilt, name) != pkgver(old, name):
             raise ValueError(f"{name}: pkgver {pkgver(rebuilt, name)} is not live's "
                              f"{pkgver(old, name)}")

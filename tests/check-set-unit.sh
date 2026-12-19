@@ -188,3 +188,38 @@ cp "$work/manifest" "$setdir/set.json"
 sed -i 's/"signing": "repo"/"signing": "throwaway"/' "$work/inputs.json"
 run_check 2 'signing'
 echo "  OK signing input in both directions"
+
+# 10-package set (Plasma Fusion 0.12.0+ with plasma-fusion-launcherentry).
+python - "$work/ten.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+manifest = json.loads(Path("tests/fixtures/set-157.json").read_text())
+manifest["records"]["launcherentry"] = {"qt": "6.12.1"}
+style = next(p for p in manifest["packages"] if p["name"] == "plasma-fusion-style")
+manifest["packages"].append(dict(
+    style,
+    name="plasma-fusion-launcherentry",
+    file="plasma-fusion-launcherentry-0.9.1-157-x86_64.pkg.tar.zst",
+))
+Path(sys.argv[1]).write_text(json.dumps(manifest))
+PY
+mkdir "$work/ten"
+FIXTURE_JSON=$work/ten.json bash tests/make-fixture-set.sh "$work/ten/set"
+cp "$work/ten/inputs.json" "$work/inputs.json"
+pkgbuild_eight=$work/PKGBUILD-eight
+cat >"$pkgbuild_eight" <<'RECIPE'
+pkgbase=plasma-fusion
+pkgname=(plasma-fusion plasma-fusion-decoration plasma-fusion-settings
+         plasma-fusion-navigation plasma-fusion-quicklook plasma-fusion-copytext
+         plasma-fusion-style plasma-fusion-launcherentry)
+pkgver=0.9.1
+RECIPE
+setdir=$work/ten/set
+run_check 2 'pkgname'
+pkgbuild=$pkgbuild_eight
+run_check 0 ''
+setdir=$work/valid
+run_check 2 'pkgname'
+echo "  OK ten-package set with plasma-fusion-launcherentry"

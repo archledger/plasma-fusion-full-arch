@@ -16,7 +16,6 @@ from pathlib import Path
 
 from .manifest import (
     DB_LIVE,
-    SET_NAMES,
     Manifest,
     Package,
     Source,
@@ -183,7 +182,7 @@ def check_packages(directory: Path, manifest: Manifest, entries: dict[str, Path]
 
 def package_source(sources: Sources, name: str) -> Source:
     """The source a set's package NAME is built from: the fork for kwin-fusion, the recipes for
-    plasma-fusion-full, Plasma Fusion for the seven."""
+    plasma-fusion-full, Plasma Fusion for its split packages."""
     return (sources.kwin if name == "kwin-fusion"
             else sources.recipes if name == "plasma-fusion-full" else sources.plasma_fusion)
 
@@ -256,8 +255,10 @@ def check(args) -> int:
     check_request(manifest, inputs, args.set, args.run_url, args.image_ref)
     expected_sources = manifest.sources
     names, pf = static_names_and_version(text(args.pf_pkgbuild_text))
-    if set(names) != set(SET_NAMES) - {"kwin-fusion", "plasma-fusion-full"}:
-        raise ValueError("pkgname in the PKGBUILD is not the seven Plasma Fusion packages")
+    pf_names = {p.name for p in manifest.packages} - {"kwin-fusion", "plasma-fusion-full"}
+    if set(names) != pf_names:
+        raise ValueError("pkgname in the PKGBUILD differs from the Plasma Fusion packages in "
+                         "set.json")
     if expected_sources.plasma_fusion.tag not in (None, f"v{pf}"):
         raise ValueError("pf_tag differs from the static PKGBUILD version")
     kwin_tag = expected_sources.kwin.tag

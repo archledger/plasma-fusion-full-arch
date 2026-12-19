@@ -25,8 +25,7 @@ from arch_repo.decide import (
 )
 from arch_repo.livegate import ARCH_LANE, FEDORA_LANE
 from arch_repo.manifest import (
-    DB_BETA, DB_CANDIDATES, PARTS, SET_NAMES, Approval, Manifest, Source, candidate_db,
-    same_sources,
+    DB_BETA, DB_CANDIDATES, Approval, Manifest, Source, candidate_db, same_sources,
 )
 from arch_repo.promote import required, verified
 from arch_repo.publish import SHA
@@ -280,17 +279,17 @@ def retagged(m: Manifest, kwin: str, tag: str, change: dict | None = None) -> Ma
 
 
 def pf_release(m: Manifest, commit: str, tag: str) -> Manifest:
-    """M built from another Plasma Fusion release: the eight packages at its version."""
+    """M built from another Plasma Fusion release: its Plasma Fusion packages at that version."""
     return changed_manifest(m, {"sources.plasma_fusion.commit": commit,
                                 "sources.plasma_fusion.tag": tag},
-                            {name: tag[1:] for name in SET_NAMES if name != "kwin-fusion"})
+                            {p.name: tag[1:] for p in m.packages if p.name != "kwin-fusion"})
 
 
 def against_qt(m: Manifest, version: str) -> Manifest:
     """M built against Qt VERSION: its pins, what it was built against and links, its records."""
     change = {"pins.qt": version, **{f"built_against.{q}": version for q in QT},
               **{f"linked.{q}": version for q in QT if q in m.linked},
-              **{f"records.{part}.qt": version for part in PARTS}}
+              **{f"records.{part}.qt": version for part in m.records}}
     return changed_manifest(m, change)
 
 
