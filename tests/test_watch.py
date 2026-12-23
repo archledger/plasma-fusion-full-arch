@@ -287,8 +287,11 @@ class ReportTest(unittest.TestCase):
     def test_publish_live_outcome(self):
         recover = "Recovering a promotion's publication"
         expected = {
-            "2": ("promote-refused-160", ["publish-live.sh exit 2", "no published release",
+            "2": ("promote-refused-160", ["publish-live.sh exit 2",
+                                          "no published release changed as a result "
+                                          "of this attempt",
                                           "draft live-160", recover,
+                                          "wait for the listing", "empty draft",
                                           "skips set 160 while this issue is open"]),
             "5": ("promote-refused-160", ["publish-live.sh exit 5", "differs",
                                           "draft live-160", recover]),

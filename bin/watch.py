@@ -183,9 +183,6 @@ def outcome(env: Mapping[str, str]) -> tuple[str | None, str, str] | None:
             text = (f"promote.sh exited {promote} for set {n}, which is not one of its statuses "
                     "(bin/promote.sh --help). Nothing was published.")
         return f"promote-refused-{n}", title, f"{text}\n\n{held}"
-    draft = (f"A maintainer deletes any draft live-{n} (`gh release delete live-{n}`; a draft has "
-             f"no tag yet), see {RECOVER}. Do not rerun the promote job: a fresh promotion signs "
-             "again.")
     if live == "":
         return None, f"Set {n} is signed, not published", (
             f"promote.sh signed set {n}, but publish-live.sh did not run: nothing was published.")
@@ -194,12 +191,15 @@ def outcome(env: Mapping[str, str]) -> tuple[str | None, str, str] | None:
             f"live-{n} is published as the latest live release (publish-live.sh exit 0).")
     if live in ("2", "5"):
         if live == "2":
-            what = (f"promote.sh signed set {n}, and publish-live.sh refused it or stopped before "
-                    "any published release changed (publish-live.sh exit 2): no published "
-                    "release changed.")
+            what = (f"promote.sh signed set {n} but no published release changed as a result "
+                    f"of this attempt (publish-live.sh exit 2). If GitHub has not listed "
+                    f"draft live-{n} yet, wait for the listing to settle. "
+                    "A fresh promotion can reuse a verified "
+                    "matching empty draft. Inspect any uploaded assets before retrying.")
         else:
             what = (f"The draft live-{n} differs from the signed set and stays a draft "
-                    "(publish-live.sh exit 5).")
+                    "(publish-live.sh exit 5). A maintainer must resolve the mismatch first.")
+        draft = f"See {RECOVER}. Do not rerun the promote job. A fresh promotion signs again."
         return (f"promote-refused-{n}", f"Set {n} was not published: publish-live.sh exit {live}",
                 f"{what} {draft}\n\n{held}")
     if live == "6":
