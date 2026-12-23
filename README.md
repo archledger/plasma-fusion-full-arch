@@ -117,6 +117,12 @@ it changes anything the publisher checks:
 - P's `set.json` describes set P, and P's signed database lists exactly its packages. Each of
   P's packages has that digest and a good signature.
 
+GitHub can accept a new draft before it appears in the release list. After creating it once,
+the publisher reads the full list immediately and, if the draft is absent, up to four more
+times at 10-second intervals. A failed read, an ambiguous or mismatched draft, or a change
+to the published live release IDs stops publication. If the fifth read still lacks the draft,
+the publisher exits 2 without uploading anything or changing the latest release.
+
 The release starts as a draft holding the set's files, `plasma-fusion-full-arch.asc`, and P's
 packages and signatures. A client that read P's database just before the switch still finds
 those packages under `releases/latest/download`. The publisher reads every asset of the draft
@@ -159,11 +165,10 @@ it.
 
 ### Recovering a live publication
 
-A rerun resumes only with the very signed OUTDIR of the run that failed: signing again gives other
-signature bytes, which a draft or a published `live-<R>` does not match. Neither CI caller keeps
-that output, since both sign again on every run; for them, see "Recovering a rebuild's
-publication" and "Recovering a promotion's publication". The reruns below are for a caller that
-kept OUTDIR.
+Resuming a partial upload requires the signed OUTDIR of the run that failed. Signing again
+gives different signature bytes. The reruns below are for a caller that kept OUTDIR.
+Neither CI caller keeps that output. See "Recovering a rebuild's publication" and
+"Recovering a promotion's publication" for the CI paths, including an empty draft.
 
 - Exit 2 leaves every published release as it was. An interrupted run can leave the draft
   `live-<R>`. Rerunning with the same signed output resumes it: it keeps the assets that match
@@ -556,15 +561,16 @@ What to do after a refusal:
 
 ### Recovering a promotion's publication
 
-The signed output exists only in the job that ran `promote.sh`, and a fresh promotion signs set N
-again, with signatures that differ from those already uploaded. So, as for a rebuild, a rerun of
-`publish-live.sh` resumes nothing: it stops at a draft or published `live-<N>` with other
-signatures.
+The signed output exists only in the job that ran `promote.sh`. A fresh promotion runs every
+check again and signs set N again. The publisher refuses to overwrite different signatures.
 
-- Exit 2 changed no published release, but may have left the draft `live-<N>`. Exit 5 leaves the
-  draft unpublished because its assets differ. In both cases a maintainer deletes any draft
-  `live-<N>` (`gh release delete live-<N>`; a draft has no tag yet), and a fresh promotion of N
-  runs every check again and signs again.
+- Exit 2 may leave an empty draft after a listing delay. Wait for GitHub's listing to settle.
+  Verify that the previous release is still latest (none for the first promotion), there is
+  exactly one matching draft with the expected tag, title and target `main`, it is not a
+  prerelease, and its asset list is empty. A fresh promotion can reuse that draft.
+- For a partial upload or exit 5, inspect the draft and its assets before retrying. A maintainer
+  must resolve conflicting drafts or signatures first. Never delete a release based only on a
+  missing listing.
 - Exit 6: `live-<N>` may be published, but GitHub's latest release or its download was not
   confirmed. Check `gh api repos/OWNER/NAME/releases/latest` and
   `releases/latest/download/set.json`. If `live-<N>` is published, latest and serves its own
@@ -573,12 +579,13 @@ signatures.
   the owner decides on a rollback, for example `gh release edit live-<P> --latest` (after the
   first promotion there is no earlier live set). Do not promote N again: it signs again, and
   `publish-live.sh` stops at a published `live-<N>` whose signatures differ.
-
-In the watch's promote job, publish-live.sh's exit 2 or 5 opens `promote-refused-<N>`, and the
-watch skips N while that is open: delete the draft first, then close the issue, and the watch
-promotes N afresh. Exit 6 and 13 open `publish-live-<N>` instead ("The watch").
 - Exit 13: `live-<N>` is published and verified, and only pruning failed. Nothing needs undoing;
   the next live publication prunes again, or a maintainer deletes the old releases by hand.
+
+In the watch's promote job, publish-live.sh's exit 2 or 5 opens `promote-refused-<N>`. The
+watch skips N while it is open. Close it only after resolving the refusal and checking any
+draft as above. The watch then considers N afresh. Exits 6 and 13 open `publish-live-<N>`
+instead ("The watch").
 
 ## Asking Arch
 
@@ -617,8 +624,16 @@ the probes run as root in a container. Any failure exits 3 and prints nothing on
 
 ## The watch
 
-`watch.yml` runs on `main` at minute 17 of every hour. Its `check` job reads Arch, GitHub and the
-candidate sets (`arch_repo/gather.py`) and decides what to do (`arch_repo/decide.py`), with no
+`watch.yml` is scheduled on `main` at minute 17 of every hour.
+[GitHub can delay or drop scheduled runs](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
+When investigating an alert, compare scheduled runs separately from manual dispatches with
+`gh run list -R archledger/plasma-fusion-full-arch -w watch.yml -b main --event schedule`.
+Check the gaps between run creation times, then queue times, durations and conclusions.
+Plasma Fusion's daily monitor counts any successful run on `main` within six hours, including
+a manual run. A green monitor result alone cannot confirm hourly scheduling.
+
+The watch's `check` job reads Arch, GitHub and the candidate sets (`arch_repo/gather.py`)
+and decides what to do (`arch_repo/decide.py`), with no
 environment and no key. The job summary shows the decision as JSON, `[]` when there is nothing to
 do. It also lists each set that waits for `[extra]` to have what it links, with the package and
 both versions. Then:

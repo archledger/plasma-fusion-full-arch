@@ -110,7 +110,15 @@ if args[:1] == ["api"]:
         when = os.getenv("LIST_FAIL")
         if when == "always" or (when == "after-edit" and (state / "edited").exists()):
             fail("gh: Server Error (HTTP 500)")
-        paged(releases())
+        listing = releases()
+        # A successful create can precede visibility in the paginated release list.
+        hidden = state / "hidden"
+        if hidden.exists():
+            number, left = json.loads(hidden.read_text())
+            if left:
+                listing = [r for r in listing if r["id"] != number]
+                hidden.write_text(json.dumps([number, left - 1]))
+        paged(listing)
     elif endpoint == f"{api}/latest":
         assert not rest, args
         if status := os.getenv("LATEST_STATUS"):
@@ -152,6 +160,8 @@ elif args[:2] == ["release", "create"]:
     counter.write_text(str(number + 7))
     save(dict(id=number, tag_name=tag, name=args[9], draft=True, prerelease=False,
               body=Path(args[-1]).read_text(), target_commitish="main", created_at=clock()))
+    if delay := os.getenv("HIDE_DRAFT_READS"):
+        (state / "hidden").write_text(json.dumps([number, int(delay)]))
 elif args[:2] == ["release", "upload"]:
     tag = args[2]
     assert args[3:5] == ["--repo", "example/arch"] and "--clobber" not in args, args
@@ -643,6 +653,29 @@ check_first_publication_needs_flag() {
   run_publish 2 'only for the first publication' "$s158" --first
   no_mutations
   echo "  OK check_first_publication_needs_flag: --first only without live; notes name the set"
+}
+
+check_waits_for_new_draft() {
+  # Only the fifth post-create listing shows the draft. The initial read is for the baseline.
+  restore_state 157
+  HIDE_DRAFT_READS=4 run_publish 0 '' "$s158" --previous 157
+  same "$(grep -c '^release create ' "$GH_LOG")" 1
+  same "$(grep -c '^release upload ' "$GH_LOG")" 1
+  same "$(grep -c '^release edit ' "$GH_LOG")" 1
+  same "$(query latest)" live-158
+  same_assets live-158 "$s158" "$s157"
+
+  # One more missed listing must leave the draft untouched and the previous release latest.
+  restore_state 157
+  HIDE_DRAFT_READS=5 run_publish 2 'the new draft live-158 is not listed' "$s158" --previous 157
+  same "$(grep -c '^api repos/example/arch/releases?per_page=100 ' "$GH_LOG")" 6
+  same "$(grep -c '^release create ' "$GH_LOG")" 1
+  same "$(grep -c '^release ' "$GH_LOG")" 1
+  test ! -s "$CURL_LOG"
+  same "$(query latest)" live-157
+  same "$(query draft live-158)" true
+  test ! -e "$GH_STATE/assets/$(query id live-158)"
+  echo "  OK check_waits_for_new_draft: one create, bounded reads, no upload on timeout"
 }
 
 check_refuses_not_newer() {
@@ -1166,6 +1199,7 @@ check_documents_exit_codes() {
 
 check_verifies_what_it_publishes
 check_first_publication_needs_flag
+check_waits_for_new_draft
 check_refuses_not_newer
 check_carries_previous_generation
 check_refuses_a_live_set_the_gate_did_not_verify

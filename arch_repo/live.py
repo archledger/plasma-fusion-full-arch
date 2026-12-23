@@ -35,7 +35,7 @@ KEY = "plasma-fusion-full-arch.asc"
 DB_FILES = tuple(f"{DB_LIVE}.{ext}" for ext in ("db", "db.sig", "files", "files.sig"))
 TITLE = "Plasma Fusion full profile, set {}"
 KEEP = 10  # live releases kept, by set number
-TRIES = 5  # reads of releases/latest/download/set.json after publishing
+TRIES = 5  # reads after creating a draft, and separately for the public download
 INTERVAL = 10  # seconds between them; PUBLISH_LIVE_INTERVAL overrides it for tests
 # gpgv status codes that make a signature unacceptable even when GOODSIG or VALIDSIG appears.
 REFUSED = frozenset("BADSIG ERRSIG EXPSIG EXPKEYSIG REVKEYSIG KEYEXPIRED KEYREVOKED "
@@ -320,6 +320,25 @@ def find_draft(listing: list[dict], tag: str, title: str) -> dict | None:
     return draft
 
 
+def wait_for_draft(releases: str, tag: str, title: str, live: dict[int, dict],
+                   interval: int) -> dict:
+    """GitHub can acknowledge creation before the draft appears in the release list."""
+    before = {n: r["id"] for n, r in live.items()}
+    for attempt in range(TRIES):
+        if attempt:
+            print(f"Waiting for GitHub to list draft {tag} (read {attempt + 1}/{TRIES})",
+                  file=sys.stderr)
+            time.sleep(interval)
+        listing = release_list(releases)
+        current = published_live(listing)
+        if {n: r["id"] for n, r in current.items()} != before:
+            raise Refused(f"published live releases changed while waiting for draft {tag}")
+        draft = find_draft(listing, tag, title)
+        if draft is not None:
+            return draft
+    raise Refused(f"the new draft {tag} is not listed after {TRIES} reads")
+
+
 def check_assets(label: str, inventory: list[dict], expected: dict[str, tuple[Path, str]],
                  releases: str | None = None) -> set[str]:
     """The release's assets that match; with releases, require all of them and read each back.
@@ -514,9 +533,7 @@ def publish(args, progress: Progress) -> None:
                 text.write_text(notes(manifest, previous))
                 gh("release", "create", tag, "--repo", args.repo, "--draft", "--target", "main",
                    "--title", title, "--notes-file", str(text))
-                draft = find_draft(release_list(releases), tag, title)
-                if draft is None:
-                    raise ValueError(f"the new draft {tag} is not listed")
+                draft = wait_for_draft(releases, tag, title, live, interval)
             draft_id = positive_int(draft["id"])
             label = f"draft {tag}"
             # An interrupted run resumes only if every asset already there is exactly expected.
